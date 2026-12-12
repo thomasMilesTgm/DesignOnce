@@ -59,3 +59,9 @@ slider blocked by a stop, explicit contact permissions, and invalid inputs.
   minus radii and growth is a lower bound; a nonpositive result is inconclusive, not penetration.
   The returned indices identify the pair determining the bound, not necessarily the nearest CAD
   surfaces. Tests compare random placed parts against `golf::clearance` via `Part::distance_to`.
+- `RobotState::displacement_bounds` returns upper bounds on every point's rigid displacement between
+  two states of the same model. The norm of an affine displacement is convex, so its maximum on a
+  polytope occurs at a vertex. STL hull vertices therefore give the exact maximum apart from
+  outward rounding; curved geometry uses enclosing vertices and can be looser. A bound at most d
+  certifies containment in the earlier geometry grown by d. Failure of that sufficient condition
+  does not prove escape. No sampling or claim about the intervening motion is involved.

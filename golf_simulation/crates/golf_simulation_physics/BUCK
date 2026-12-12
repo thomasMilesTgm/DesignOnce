@@ -13,6 +13,7 @@ rust_library(
     cargo_version = "0.1.0",
     srcs = glob(["src/**/*.rs"]),
     doctests = True,
+    examples = ["robot_queries"],
     doc_link_style = "static",
     edition = "2024",
     deps = [

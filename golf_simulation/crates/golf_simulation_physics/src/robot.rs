@@ -1055,4 +1055,93 @@ mod clearance_tests {
         assert!(a.clearance(&[-1.], &b, &[0.]).is_err());
     }
 }
+impl RobotState<'_> {
+    /// Writes upper bounds on each link's point displacement between these states, in millimetres,
+    /// without allocating.
+    /// A bound at most `d` certifies inclusion in the earlier geometry grown by `d`.
+    ///
+    /// # Guarantees
+    /// Mesh bounds are exact apart from outward rounding; curved geometry bounds can be looser.
+    /// This checks the two supplied poses, not the path between them.
+    ///
+    /// # Errors
+    /// [`RobotQueryError`] for different model instances, invalid states, wrong output size, or
+    /// arithmetic overflow.
+    pub fn displacement_bounds(
+        &self,
+        other: &RobotState<'_>,
+        output_mm: &mut [f64],
+    ) -> Result<(), RobotQueryError> {
+        use golf::spaces::rounding;
+        self.placements()?;
+        other.placements().map_err(|e| RobotQueryError { robot: 1, ..e })?;
+        if !std::ptr::eq(self.robot, other.robot) || output_mm.len() != self.robot.links.len() {
+            return Err(RobotQueryError { robot: 0, link: None,
+                reason: "states must share a model and output must match its links" });
+        }
+        for (index, (link, result)) in self.robot.links.iter().zip(output_mm).enumerate() {
+            let a = self.placements[index];
+            let b = other.placements[index];
+            if std::ptr::eq(self, other) || link.vertices.is_empty() {
+                *result = 0.;
+                continue;
+            }
+            let translation = b.position() - a.position();
+            let maximum = link
+                .vertices
+                .iter()
+                .map(|p| (translation + b.vector(*p) - a.vector(*p)).length())
+                .fold(0., f64::max);
+            let size = rounding::size_of([a.position(), b.position()]) + link.reach_mm();
+            *result = (maximum
+                + rounding::over(self.robot.links.len(), size))
+            .next_up();
+            if !result.is_finite() {
+                return Err(RobotQueryError { robot: 0, link: Some(index), reason: "displacement overflow" });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use golf::spaces::rounding;
+
+    use super::*;
+
+    #[test]
+    fn displacement_certifies_full_geometry_for_rotation_translation_and_identity() {
+        let robot =
+            Robot::new("box", vec![Part::cuboid(20., 4., 2., None).expect("box")]).expect("model");
+        let a = robot.state(&[], Location::IDENTITY).expect("pose");
+        let mut output = [f64::NAN];
+        a.displacement_bounds(&a, &mut output).expect("identity");
+        assert_eq!(output, [0.]);
+        let b = robot
+            .state(&[], Location::translation(3., 4., 0.).expect("translation"))
+            .expect("pose");
+        a.displacement_bounds(&b, &mut output).expect("translation");
+        assert!(output[0] >= 5.);
+        assert!((output[0] - 5.).abs() <= rounding::over(8, 20.));
+        let b = robot
+            .state(&[], Location::rotation(0., 0., 180.).expect("rotation"))
+            .expect("pose");
+        a.displacement_bounds(&b, &mut output).expect("rotation");
+        let expected = 2. * 104_f64.sqrt();
+        assert!(output[0] >= expected);
+        assert!((output[0] - expected).abs() <= rounding::over(8, 20.));
+        for x in [-10., 0., 10.] {
+            for y in [-2., 0., 2.] {
+                for z in [-1., 0., 1.] {
+                    let point = Vector3::new(x, y, z);
+                    assert!((b.placements[0].point(point) - point).length() <= output[0]);
+                }
+            }
+        }
+        let separate_model = Robot::new("box", vec![]).expect("model");
+        let separate = separate_model.state(&[], Location::IDENTITY).expect("pose");
+        assert!(a.displacement_bounds(&separate, &mut output).is_err());
+    }
+}
 
