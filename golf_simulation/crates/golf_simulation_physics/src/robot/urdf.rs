@@ -19,15 +19,14 @@ use super::RobotJointKind;
 /// Design limit on raw and converted mimic multipliers, restricting amplification of input rounding.
 const MAX_MIMIC_MULTIPLIER: f64 = 1e6;
 const MM_PER_METRE: f64 = 1000.;
-/// STL facets stay separate at sharp edges; this does not change their geometry.
-const STL_FACE_ANGLE_DEGREES: f64 = 30.;
 
 impl Robot {
     /// Loads a URDF with mesh paths relative to its directory. File URIs also work.
     /// Use [`from_urdf`](Self::from_urdf) to resolve package URIs.
     ///
     /// # Errors
-    /// [`RobotError::Io`] for unreadable files; other errors are those of [`from_urdf`](Self::from_urdf).
+    /// [`RobotError::Io`] for unreadable files; other errors are those of
+    /// [`from_urdf`](Self::from_urdf).
     pub fn load_urdf(path: &Path) -> Result<Self, RobotError> {
         let xml = std::fs::read_to_string(path).map_err(|source| RobotError::Io {
             name: path.display().to_string(),
@@ -39,13 +38,20 @@ impl Robot {
         })
     }
 
-    /// Imports collision geometry, or visual geometry when a link has no collisions, using golf's STL reader.
-    /// `read_mesh` resolves filenames and returns STL bytes; URDF metres and radians become millimetres and degrees.
+    /// Imports every collision element, or visual elements only when a link has no collisions.
+    /// Boxes, cylinders and spheres become golf solids; STL meshes become triangle-preserving sheets.
+    ///
+    /// # Inputs
+    /// `read_mesh` resolves filenames and returns STL bytes; URDF metres and radians become
+    /// millimetres and degrees.
     ///
     /// # Errors
-    /// [`RobotError`] names invalid links, joints, unsupported geometry, unresolved files, or malformed XML.
+    /// [`RobotError`] names invalid links, joints, unsupported geometry, unresolved files, or
+    /// malformed XML.
     /// Mesh scale must be positive; floating and planar joints are rejected.
-    /// Mimic joints retain independent position inputs and limits; callers supply their coordinated positions.
+    /// Mimic joints consume no input and retain their affine relationship.
+    /// Raw and converted mimic multiplier magnitudes must not exceed 1,000,000.
+    /// Out-of-limit or uncertifiable positions return errors.
     pub fn from_urdf(
         xml: &str,
         mut read_mesh: impl FnMut(&str) -> std::io::Result<Vec<u8>>,
@@ -105,51 +111,87 @@ impl Robot {
                             node,
                             name: element.name,
                         };
-                        let shape = node
-                            .children()
-                            .find(|n| n.has_tag_name("geometry"))
-                            .and_then(|n| n.children().find(|c| c.is_element()))
+                        let container = geometry
+                            .child("geometry")
                             .ok_or_else(|| geometry.error("missing geometry"))?;
-                        if !shape.has_tag_name("mesh") {
-                            return Err(geometry.error("geometry must be an STL mesh"));
+                        let mut shapes = container.children().filter(|c| c.is_element());
+                        let shape = shapes
+                            .next()
+                            .ok_or_else(|| geometry.error("missing geometry"))?;
+                        if shapes.next().is_some() {
+                            return Err(geometry.error("expected exactly one geometry shape"));
                         }
-                        let mesh = Element {
+                        let shape_element = Element {
                             node: shape,
                             name: element.name,
                         };
-                        let filename = shape
-                            .attribute("filename")
-                            .ok_or_else(|| mesh.error("missing mesh filename"))?;
-                        let scale = mesh
-                            .numbers::<3>(shape.attribute("scale"))?
-                            .unwrap_or([1.; 3]);
-                        if scale.iter().any(|v| *v <= 0.) {
-                            return Err(mesh.error("mesh scale must be positive"));
-                        }
-                        let bytes = read_mesh(filename).map_err(|source| RobotError::Io {
-                            name: format!("link {} mesh {filename}", element.name),
-                            source,
-                        })?;
-                        let build = || -> Result<Part, golf::modelling_api::ModelError> {
-                            let io = |e: &dyn std::fmt::Display| {
-                                ModelError::new(ErrorKind::Io, "robot STL", e.to_string())
-                            };
-                            let facets = golf::facets::read_stl(&bytes).map_err(|e| io(&e))?;
-                            let scale = Vector3::from_array(scale) * MM_PER_METRE;
-                            let scaled = golf::facets::FacetBody::new(
-                                facets.points().iter().map(|p| *p * scale).collect(),
-                                facets.triangles().to_vec(),
-                            )
-                            .map_err(|e| io(&e))?;
-                            Part::from_part(
-                                golf::part::from_facets(
-                                    &scaled,
-                                    STL_FACE_ANGLE_DEGREES.to_radians(),
-                                )
-                                .map_err(|e| io(&e))?,
-                            )
+                        let scalar = |attribute| -> Result<f64, RobotError> {
+                            let value = shape_element
+                                .numbers::<1>(shape.attribute(attribute))?
+                                .ok_or_else(|| geometry.error("missing primitive dimension"))?[0];
+                            if value <= 0. || !(value * MM_PER_METRE).is_finite() {
+                                return Err(geometry
+                                    .error("primitive dimensions must be positive and finite"));
+                            }
+                            Ok(value * MM_PER_METRE)
                         };
-                        let mut part = build().map_err(|source| RobotError::Geometry {
+                        let built = match shape.tag_name().name() {
+                            "box" => {
+                                let size = shape_element
+                                    .numbers::<3>(shape.attribute("size"))?
+                                    .ok_or_else(|| geometry.error("missing box size"))?;
+                                if size
+                                    .iter()
+                                    .any(|v| *v <= 0. || !(v * MM_PER_METRE).is_finite())
+                                {
+                                    return Err(
+                                        geometry.error("box size must be positive and finite")
+                                    );
+                                }
+                                let [x, y, z] = size.map(|v| v * MM_PER_METRE);
+                                Part::cuboid(x, y, z, None)
+                            }
+                            "cylinder" => {
+                                Part::cylinder(scalar("radius")?, scalar("length")?, None)
+                            }
+                            "sphere" => Part::sphere(scalar("radius")?, None),
+                            "mesh" => {
+                                let filename = shape
+                                    .attribute("filename")
+                                    .ok_or_else(|| shape_element.error("missing mesh filename"))?;
+                                let scale = shape_element
+                                    .numbers::<3>(shape.attribute("scale"))?
+                                    .unwrap_or([1.; 3]);
+                                if scale.iter().any(|v| *v <= 0.) {
+                                    return Err(shape_element.error("mesh scale must be positive"));
+                                }
+                                let bytes =
+                                    read_mesh(filename).map_err(|source| RobotError::Io {
+                                        name: format!("link {} mesh {filename}", element.name),
+                                        source,
+                                    })?;
+                                let build = || -> Result<Part, golf::modelling_api::ModelError> {
+                                    let io = |e: &dyn std::fmt::Display| {
+                                        ModelError::new(ErrorKind::Io, "robot STL", e.to_string())
+                                    };
+                                    let facets =
+                                        golf::facets::read_stl(&bytes).map_err(|e| io(&e))?;
+                                    let scale = Vector3::from_array(scale) * MM_PER_METRE;
+                                    let scaled = golf::facets::FacetBody::new(
+                                        facets.points().iter().map(|p| *p * scale).collect(),
+                                        facets.triangles().to_vec(),
+                                    )
+                                    .map_err(|e| io(&e))?;
+                                    Part::from_part(
+                                        golf::part::from_facet_surface(scaled)
+                                            .map_err(|e| io(&e))?,
+                                    )
+                                };
+                                build()
+                            }
+                            _ => return Err(geometry.error("unsupported geometry")),
+                        };
+                        let mut part = built.map_err(|source| RobotError::Geometry {
                             name: element.name.into(),
                             source,
                         })?;
@@ -214,18 +256,12 @@ impl Robot {
                     let limits = if node.attribute("type") == Some("continuous") {
                         [-f64::MAX, f64::MAX]
                     } else {
-                        ["lower", "upper"]
-                            .map(|a| {
-                                e.numbers::<1>(limit.attribute(a))
-                                    .and_then(|v| {
-                                        v.ok_or_else(|| e.error("missing position limit"))
-                                    })
-                                    .map(|v| convert(v[0]))
-                            })
-                            .into_iter()
-                            .collect::<Result<Vec<_>, _>>()?
-                            .try_into()
-                            .map_err(|_| e.error("invalid limits"))?
+                        let [lower, upper] = ["lower", "upper"].map(|a| {
+                            e.numbers::<1>(limit.attribute(a))
+                                .and_then(|v| v.ok_or_else(|| e.error("missing position limit")))
+                                .map(|v| convert(v[0]))
+                        });
+                        [lower?, upper?]
                     };
                     (limits, convert(speed))
                 };
@@ -258,7 +294,12 @@ impl Robot {
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
         let [base] = roots.as_slice() else {
-            return Err(RobotError::invalid("URDF", "expected one base link"));
+            let name = roots
+                .first()
+                .and_then(|i| links.get(*i))
+                .or_else(|| links.first())
+                .map_or("URDF", |(name, _)| *name);
+            return Err(RobotError::invalid(name, "expected one base link"));
         };
         let (name, parts) = &mut links[*base];
         let mut robot = Robot::new(
@@ -292,7 +333,12 @@ impl Robot {
                 added[index] = true;
             }
             if before == robot.links.len() {
-                return Err(RobotError::invalid("URDF", "disconnected joint cycle"));
+                let name = joints
+                    .iter()
+                    .zip(&added)
+                    .find(|(_, added)| !**added)
+                    .map_or("URDF", |((_, _, joint), _)| joint.name.as_str());
+                return Err(RobotError::invalid(name, "disconnected joint cycle"));
             }
         }
         for node in root.children().filter(|n| n.has_tag_name("joint")) {
@@ -360,11 +406,12 @@ impl Robot {
         while resolved.iter().any(|done| !done) {
             let before = robot.mimic_order.len();
             for (index, link) in robot.links.iter().enumerate() {
-                if let Some(mimic) = link.mimic {
-                    if !resolved[index] && resolved[mimic.target] {
-                        robot.mimic_order.push(index);
-                        resolved[index] = true;
-                    }
+                if let Some(mimic) = link.mimic
+                    && !resolved[index]
+                    && resolved[mimic.target]
+                {
+                    robot.mimic_order.push(index);
+                    resolved[index] = true;
                 }
             }
             if before == robot.mimic_order.len() {
@@ -650,6 +697,104 @@ mod singleton_tests {
                 Err(RobotError::Invalid { name, reason: actual })
                     if name == "follow" && actual == reason
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRIANGLE: &[u8] = b"solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0.001 0 0\nvertex 0 0.001 0\nendloop\nendfacet\nendsolid t\n";
+
+    #[test]
+    fn imports_all_collision_shapes_at_their_origins() {
+        for mesh in [
+            "",
+            "<collision><geometry><mesh filename='tiny'/></geometry></collision>",
+        ] {
+            let xml = format!("<robot name='r'><link name='body'>{mesh}
+                <visual><geometry><mesh filename='unused'/></geometry></visual>
+                <collision><geometry><box size='1 1 1'/></geometry></collision>
+                <collision><origin xyz='0 0 2'/><geometry><cylinder radius='0.01' length='0.04'/></geometry></collision>
+                <collision><origin xyz='0 3 0'/><geometry><sphere radius='0.02'/></geometry></collision>
+                </link></robot>");
+            let robot = Robot::from_urdf(&xml, |name| {
+                assert_eq!(name, "tiny");
+                Ok(TRIANGLE.to_vec())
+            })
+            .expect("all supported geometry imports");
+            assert_eq!(
+                robot.links()[0].parts().len(),
+                if mesh.is_empty() { 3 } else { 4 }
+            );
+            let parts = robot.links()[0].parts();
+            let cylinder = parts[parts.len() - 2]
+                .bounding_box()
+                .expect("cylinder bounds");
+            assert_eq!(cylinder.min.z, 1980.);
+            assert_eq!(cylinder.max.z, 2020.);
+            let sphere = parts[parts.len() - 1]
+                .bounding_box()
+                .expect("sphere bounds");
+            assert_eq!(sphere.min.y, 2980.);
+            assert_eq!(sphere.max.y, 3020.);
+            let cube = Robot::new(
+                "obstacle",
+                vec![Part::cuboid(2., 2., 2., None).expect("cube")],
+            )
+            .expect("model");
+            let obstacle = cube
+                .state(&[], Location::translation(100., 0., 0.).expect("pose"))
+                .expect("state");
+            let state = robot.state(&[], Location::IDENTITY).expect("state");
+            assert!(
+                state
+                    .clearance(&[0.], &obstacle, &[0.])
+                    .expect("clearance")
+                    .expect("geometry")
+                    .distance_mm
+                    <= 0.
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_selected_geometry_is_named_and_never_uses_visual_fallback() {
+        for shape in [
+            "",
+            "<cone/>",
+            "<box/>",
+            "<sphere radius='NaN'/>",
+            "<box size='1 bad 1'/>",
+            "<box size='1 1 1'/><sphere radius='1'/>",
+        ] {
+            let xml = format!(
+                "<robot name='r'><link name='body'><visual><geometry><mesh filename='unused'/></geometry></visual><collision><geometry>{shape}</geometry></collision></link></robot>"
+            );
+            assert!(
+                matches!(Robot::from_urdf(&xml, |_| panic!("must not load visual")), Err(RobotError::Invalid { name, .. }) if name == "body")
+            );
+        }
+    }
+
+    #[test]
+    fn visual_package_mesh_supports_nonuniform_scale_and_named_read_failures() {
+        let xml = "<robot name='r'><link name='body'><visual><geometry><mesh filename='package://robot/part.stl' scale='2 3 4'/></geometry></visual></link></robot>";
+        let robot = Robot::from_urdf(xml, |name| {
+            assert_eq!(name, "package://robot/part.stl");
+            Ok(TRIANGLE.to_vec())
+        })
+        .expect("resolver and nonuniform scale");
+        let bounds = robot.links()[0].parts()[0].bounding_box().expect("bounds");
+        assert_eq!(bounds.max, Vector3::new(2., 3., 0.));
+        assert!(
+            matches!(Robot::from_urdf(xml, |_| Err(std::io::ErrorKind::NotFound.into())), Err(RobotError::Io { name, .. }) if name.contains("body") && name.contains("package://robot/part.stl"))
+        );
+        for scale in ["0 1 1", "-1 1 1", "1 NaN 1", "1 2"] {
+            assert!(
+                matches!(Robot::from_urdf(&xml.replace("2 3 4", scale), |_| panic!("invalid before read")), Err(RobotError::Invalid { name, .. }) if name == "body")
+            );
         }
     }
 }

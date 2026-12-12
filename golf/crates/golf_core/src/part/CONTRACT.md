@@ -378,3 +378,7 @@ cache.
   where more than two triangles share it, is an error. Each group's triangles and each shell are
   found once, with no search over all of them. Triangles in a shell connect through shared edges.
   Each open shell is a sheet. A closed shell with negative signed volume is a void.
+
+- `from_facet_surface` preserves all supplied triangles in one mesh face owned by a sheet,
+  including duplicate triangles and nonmanifold junctions. It does not infer a solid or join
+  triangle edges into B-rep topology. Coordinates, indices, and winding are retained.

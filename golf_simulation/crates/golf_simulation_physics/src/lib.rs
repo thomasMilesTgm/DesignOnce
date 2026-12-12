@@ -17,6 +17,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0 */
 //!   measured.
 //! - [`Simulation::motion_recording`] and [`Simulation::assembly_recording`] give JSON that
 //!   Cinema JS plays back.
+//! - [`robot::Robot`] places jointed parts without dynamics and bounds their speed, clearance,
+//!   and displacement between states.
 //!
 //! No Rapier type is in the public API.
 //!

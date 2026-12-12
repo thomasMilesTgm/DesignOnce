@@ -40,8 +40,9 @@ slider blocked by a stop, explicit contact permissions, and invalid inputs.
 
 - `physics::robot::Robot` assembles parts in a tree by adding each child after its parent.
   Link and joint names are unique. Fixed joints consume no position input.
-- URDF import uses golf's STL reader, selecting all collision elements of a link when present,
-  otherwise all visual elements. Mesh coordinates and origins use URDF metres, converted to mm;
+- URDF import uses golf's STL reader, selecting collision meshes of a link when present,
+  otherwise its visual meshes. Primitive collision proxies do not replace visual mesh geometry.
+  Mesh coordinates and origins use URDF metres, converted to mm;
   joint angles and angular rates convert from radians to degrees. A custom resolver handles URIs.
 - Robot geometry must have certified face enclosures. Unsupported geometry returns a named error;
   display tessellation is not used as a certificate. Empty links represent frames without geometry.

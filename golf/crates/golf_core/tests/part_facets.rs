@@ -591,3 +591,24 @@ fn an_inward_tetrahedron_is_a_void_only_with_volume_beyond_rounding() {
         }
     }
 }
+
+#[test]
+fn facet_surface_preserves_duplicate_and_nonmanifold_triangles() {
+    let points = vec![Point3::ZERO, Point3::X, Point3::Y, Point3::Z];
+    let triangles = vec![[0, 1, 2], [0, 1, 2], [0, 1, 3]];
+    let facets =
+        FacetBody::new(points.clone(), triangles.clone()).expect("finite indexed triangles");
+    let part =
+        golf_core::part::from_facet_surface(facets).expect("surface import preserves triangles");
+    assert_eq!(part.faces().count(), 1);
+    assert_eq!(part.sheets().count(), 1);
+    assert_eq!(part.bodies().count(), 0);
+    let (key, _) = part.faces().next().expect("one face");
+    let face = part.face(key).expect("face query");
+    let surface = face.surface_local();
+    let golf_core::geometry::Surface::Mesh(mesh) = surface.geometry.as_ref() else {
+        panic!("surface import must retain a mesh");
+    };
+    assert_eq!(mesh.facets().points(), points);
+    assert_eq!(mesh.facets().triangles(), triangles);
+}

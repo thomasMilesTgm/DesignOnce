@@ -390,3 +390,25 @@ fn face_loops(
     }
     Ok(loops)
 }
+
+/// A sheet retaining all triangles as one mesh face, without inferring solid topology or joining
+/// triangle edges.
+/// Duplicate triangles and nonmanifold triangle junctions retain their coordinates and winding.
+///
+/// # Errors
+/// [`OperationError`] when the sheet cannot be committed.
+pub fn from_facet_surface(facets: FacetBody) -> Result<Part, OperationError> {
+    let mut operation = Operation::construction()?;
+    let mut edit = operation.batch()?;
+    let frame = edit.reserve_body(golf_spaces::typed::Isometry::identity())?;
+    edit.stage_in_frame(frame)?;
+    let surface = Arc::new(Placed::new(
+        Surface::Mesh(Arc::new(MeshPatch::new(facets))),
+        golf_spaces::Rigid::IDENTITY,
+    ));
+    let face = edit.add_placed_face(&surface, true, Vec::new(), BASE_TOLERANCE)?;
+    let shell = edit.add_shell(vec![face])?;
+    edit.finish_sheet(frame, shell, None)?;
+    edit.materialize()?;
+    operation.commit().map(|(part, _)| part)
+}

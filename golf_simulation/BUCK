@@ -11,7 +11,7 @@ rust_library(
     cargo_categories = ["simulation", "science"],
     # golf_simulation's crates have their own version, not golf's.
     cargo_version = "0.1.0",
-    tests = ["physics", "recording"],
+    tests = ["physics", "recording", "robots"],
     examples = ["robot_arm"],
     bin_deps = ["oss//golf:golf", "third_party//rust:serde_json"],
     unittest = False,  # bargo: no unit tests

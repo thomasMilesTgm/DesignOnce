@@ -58,7 +58,7 @@ impl RobotError {
     }
 }
 
-/// An allocation-free query failure; resolve names through the affected robot's links outside the query.
+/// An allocation-free query failure. Resolve names through the affected robot's links outside the query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("robot {robot}, link {link:?}: {reason}")]
 pub struct RobotQueryError {
@@ -77,7 +77,8 @@ pub enum RobotJointKind {
     Fixed,
     /// Rotation about the axis, with positions and rates in degrees and degrees per second.
     Revolute,
-    /// Translation along the axis, with positions and rates in millimetres and millimetres per second.
+    /// Translation along the axis, with positions and rates in millimetres and millimetres per
+    /// second.
     Prismatic,
 }
 
@@ -90,11 +91,13 @@ pub struct RobotJoint {
     pub origin: Location,
     /// The permitted motion.
     pub kind: RobotJointKind,
-    /// A nonzero direction in the joint frame; construction normalizes it.
+    /// A nonzero direction in the joint frame; construction normalizes it. Fixed joints ignore this
+    /// field.
     pub axis: [f64; 3],
     /// Inclusive limits, in degrees or millimetres. Fixed joints require `[0, 0]`.
     pub limits: [f64; 2],
     /// Nonnegative finite rate, in degrees/s or mm/s. Fixed joints require zero.
+    /// Mimic bounds use the target rate and multiplier instead of this metadata.
     pub speed_limit: f64,
 }
 
@@ -120,6 +123,8 @@ pub struct RobotLink {
     mimic_rounding: [f64; 2],
     vertices: Vec<Vector3>,
     capsule: Option<Capsule>,
+    reach_mm: f64,
+    geometry_rounding_mm: f64,
 }
 
 impl RobotLink {
@@ -151,7 +156,7 @@ impl RobotLink {
 
     /// An upper bound on distance from the link origin to its geometry, in millimetres.
     pub fn reach_mm(&self) -> f64 {
-        self.vertices.iter().map(|p| p.length()).fold(0., f64::max)
+        self.reach_mm
     }
 
     fn new(name: &str, parts: Vec<Part>) -> Result<Self, RobotError> {
@@ -159,7 +164,14 @@ impl RobotLink {
             return Err(RobotError::invalid(name, "empty link name"));
         }
         let mut vertices = Vec::new();
+        let mut geometry_rounding_mm: f64 = 0.;
         for part in &parts {
+            if part.part().wireframes().next().is_some() {
+                return Err(RobotError::invalid(
+                    name,
+                    "robot parts must contain only faces",
+                ));
+            }
             if part.part().faces().next().is_none() {
                 return Err(RobotError::invalid(name, "part has no faces"));
             }
@@ -174,9 +186,27 @@ impl RobotLink {
                     .rigid();
                 let surface = face.surface_local();
                 if let golf::geometry::Surface::Mesh(mesh) = surface.geometry.as_ref() {
+                    let facets = mesh.facets();
+                    let mut used = vec![false; facets.points().len()];
+                    facets
+                        .triangles()
+                        .iter()
+                        .flatten()
+                        .for_each(|index| used[*index as usize] = true);
+                    let points = || {
+                        facets
+                            .points()
+                            .iter()
+                            .zip(&used)
+                            .filter_map(|(point, used)| used.then_some(*point))
+                    };
+                    let size = rounding::size_of(points())
+                        + placement.translation().abs().max_element()
+                        + surface.isometry.translation().abs().max_element();
+                    geometry_rounding_mm = geometry_rounding_mm.max(rounding::over(2, size));
                     vertices.extend(
-                        mesh.facets().points().iter().map(|p| {
-                            placement.transform_point(surface.isometry.transform_point(*p))
+                        points().map(|p| {
+                            placement.transform_point(surface.isometry.transform_point(p))
                         }),
                     );
                     continue;
@@ -184,6 +214,8 @@ impl RobotLink {
                 let bounds = face
                     .enclosing_bounds_local()
                     .ok_or_else(|| RobotError::invalid(name, "face has no certified enclosure"))?;
+                let size = rounding::size_of([bounds.min, bounds.max, placement.translation()]);
+                geometry_rounding_mm = geometry_rounding_mm.max(rounding::of(size));
                 vertices.extend((0..8).map(|i| {
                     placement.transform_point(Vector3::from_array(std::array::from_fn(|axis| {
                         if i & (1 << axis) == 0 {
@@ -212,8 +244,25 @@ impl RobotLink {
                 Err(_) => return Err(RobotError::invalid(name, "invalid geometry enclosure")),
             }
         }
-        let capsule = Capsule::fit(&vertices);
+        let reach_mm = if vertices.is_empty() {
+            0.
+        } else {
+            let reach = vertices.iter().map(|p| p.length()).fold(0., f64::max);
+            (reach + geometry_rounding_mm + rounding::of(reach)).next_up()
+        };
+        if !reach_mm.is_finite() {
+            return Err(RobotError::invalid(name, "geometry reach overflow"));
+        }
+        let capsule = Capsule::fit(&vertices, geometry_rounding_mm);
+        if capsule
+            .as_ref()
+            .is_some_and(|c| !c.radius.is_finite() || c.segment.iter().any(|p| !p.is_finite()))
+        {
+            return Err(RobotError::invalid(name, "geometry enclosure overflow"));
+        }
         Ok(Self {
+            geometry_rounding_mm,
+            reach_mm,
             capsule,
             name: name.into(),
             parts,
@@ -247,7 +296,8 @@ pub struct Robot {
 }
 
 impl Robot {
-    /// A base link containing `parts` in its local frame. Empty geometry represents a frame-only link.
+    /// A base link containing `parts` in its local frame. Empty geometry represents a frame-only
+    /// link.
     ///
     /// # Errors
     /// [`RobotError::Invalid`] for empty names or geometry without certified face enclosures.
@@ -263,7 +313,8 @@ impl Robot {
     /// Moving joints consume positions in insertion order.
     ///
     /// # Errors
-    /// [`RobotError::Invalid`] for duplicate names, missing parents, invalid joint limits, axes, rates, or geometry.
+    /// [`RobotError::Invalid`] for duplicate names, missing parents, invalid joint limits, axes,
+    /// rates, or geometry.
     pub fn add_link(
         &mut self,
         parent: usize,
@@ -366,9 +417,11 @@ mod tests {
     fn urdf_selects_collision_meshes_and_applies_units_and_origin() {
         let xml = r#"<robot name="r"><link name="base">
             <visual><geometry><mesh filename="unused"/></geometry></visual>
-            <collision><origin xyz="1 0 0"/><geometry><mesh filename="selected" scale="2 2 2"/></geometry></collision>
+            <collision><origin xyz="1 0 0"/>
+            <geometry><mesh filename="selected" scale="2 2 2"/></geometry></collision>
             </link></robot>"#;
-        let stl = b"solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
+        let stl = b"solid t\nfacet normal 0 0 1\nouter loop\n\
+            vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
         let robot = Robot::from_urdf(xml, |name| {
             assert_eq!(name, "selected");
             Ok(stl.to_vec())
@@ -380,11 +433,38 @@ mod tests {
         assert_eq!(bounds.min, Vector3::new(1000., 0., 0.));
         assert_eq!(bounds.max, Vector3::new(3000., 2000., 0.));
     }
+
+    #[test]
+    fn urdf_orders_joints_converts_limits_and_names_disconnected_cycles() {
+        let xml = r#"<robot name="r">
+            <link name="tip"/><link name="base"/><link name="arm"/>
+            <joint name="slide" type="prismatic"><parent link="arm"/><child link="tip"/>
+            <axis xyz="0 1 0"/><limit lower="0" upper="0.1" velocity="0.2"/></joint>
+            <joint name="mount" type="fixed"><parent link="base"/><child link="arm"/>
+            <origin xyz="1 0 0" rpy="0 0 1.5707963267948966"/></joint></robot>"#;
+        let robot = Robot::from_urdf(xml, |_| panic!("no meshes")).expect("tree");
+        assert_eq!(robot.links()[0].name(), "base");
+        assert_eq!(robot.links()[2].name(), "tip");
+        let slide = robot.links()[2].joint().expect("slider");
+        assert_eq!(slide.limits, [0., 100.]);
+        assert_eq!(slide.speed_limit, 200.);
+        let state = robot.state(&[50.], Location::IDENTITY).expect("pose");
+        let actual = state.placements().expect("valid")[2].position();
+        assert!((actual - Vector3::new(950., 0., 0.)).length() <= rounding::of(1000.));
+        let cycle = r#"<robot name="r"><link name="base"/><link name="a"/><link name="b"/>
+            <joint name="a_to_b" type="fixed"><parent link="a"/><child link="b"/></joint>
+            <joint name="b_to_a" type="fixed"><parent link="b"/><child link="a"/></joint>
+            </robot>"#;
+        assert!(matches!(Robot::from_urdf(cycle, |_| panic!("no meshes")),
+            Err(RobotError::Invalid { name, .. }) if name == "a_to_b"));
+    }
 }
 
 /// Reusable placements belonging to one immutable robot model.
-/// Updates allocate no memory, including failures; a failed update invalidates the state until the next
-/// successful update.
+/// Updates allocate no memory, including failures.
+///
+/// # Validity
+/// A failed update invalidates the state until the next successful update.
 pub struct RobotState<'a> {
     robot: &'a Robot,
     placements: Vec<Location>,
@@ -392,6 +472,8 @@ pub struct RobotState<'a> {
     joint_rounding: Vec<f64>,
     segments: Vec<[Vector3; 2]>,
     valid: bool,
+    rounding_size_mm: f64,
+    position_rounding_mm: f64,
 }
 
 impl Robot {
@@ -407,6 +489,8 @@ impl Robot {
             joint_rounding: vec![0.; self.links.len()],
             segments: vec![[Vector3::ZERO; 2]; self.links.len()],
             valid: false,
+            rounding_size_mm: 0.,
+            position_rounding_mm: 0.,
         };
         state.update(positions, base)?;
         Ok(state)
@@ -472,7 +556,11 @@ impl RobotState<'_> {
                 };
             }
         }
+        let mut rounding_size_mm = base.position().abs().max_element();
+        let mut translation_error = 0.;
+        let mut angle_error = 0.;
         for (index, link) in self.robot.links.iter().enumerate() {
+            rounding_size_mm += link.reach_mm();
             let placement = match (&link.joint, link.parent) {
                 (Some(joint), Some(parent)) => {
                     let position = self.joint_positions[index];
@@ -497,6 +585,14 @@ impl RobotState<'_> {
                             link: Some(index),
                             reason: "position is not finite or outside limits",
                         });
+                    }
+                    rounding_size_mm += joint.origin.position().length();
+                    if joint.kind == RobotJointKind::Prismatic {
+                        rounding_size_mm += (position.abs() + error).next_up();
+                        translation_error = (translation_error + error).next_up();
+                    } else if joint.kind == RobotJointKind::Revolute {
+                        angle_error =
+                            (angle_error + error + rounding::of(DEGREES_PER_TURN)).next_up();
                     }
                     let axis = Vector3::from_array(joint.axis);
                     let motion = match joint.kind {
@@ -529,10 +625,34 @@ impl RobotState<'_> {
             if let Some(capsule) = &link.capsule {
                 self.segments[index] = capsule.segment.map(|p| placement.point(p));
                 if self.segments[index].iter().any(|p| !p.is_finite()) {
-                    return Err(RobotQueryError { robot: 0, link: Some(index), reason: "placed geometry overflow" });
+                    return Err(RobotQueryError {
+                        robot: 0,
+                        link: Some(index),
+                        reason: "placed geometry overflow",
+                    });
                 }
             }
         }
+        if !rounding_size_mm.is_finite() {
+            return Err(RobotQueryError {
+                robot: 0,
+                link: None,
+                reason: "coordinate bound overflow",
+            });
+        }
+        // The sum of reaches, origins and prismatic travel bounds every downstream lever arm.
+        let angular_travel = (angle_error.to_radians().next_up() * rounding_size_mm).next_up();
+        let position_error = (translation_error + angular_travel).next_up();
+        self.position_rounding_mm =
+            (position_error + rounding::over(self.robot.links.len(), position_error)).next_up();
+        if !self.position_rounding_mm.is_finite() {
+            return Err(RobotQueryError {
+                robot: 0,
+                link: None,
+                reason: "position uncertainty overflow",
+            });
+        }
+        self.rounding_size_mm = rounding_size_mm;
         self.valid = true;
         Ok(())
     }
@@ -636,7 +756,7 @@ pub struct BaseSpeed {
 
 impl Robot {
     /// Upper bounds in mm/s for every link's points, over all positions within joint limits.
-    /// The bounds assume the base and joint rates stay within their supplied magnitude limits.
+    /// The bounds assume base and independent joint rates stay within their supplied limits.
     ///
     /// # Errors
     /// [`RobotError::Invalid`] for negative or non-finite base rates, or arithmetic overflow.
@@ -700,6 +820,7 @@ impl Robot {
                                     .iter()
                                     .map(|p| p.cross(axis).length())
                                     .fold(0., f64::max)
+                                    + link.geometry_rounding_mm
                             } else {
                                 distance
                             };
@@ -852,7 +973,7 @@ struct Capsule {
 }
 
 impl Capsule {
-    fn fit(vertices: &[Vector3]) -> Option<Self> {
+    fn fit(vertices: &[Vector3], geometry_rounding_mm: f64) -> Option<Self> {
         use golf::spaces::rounding;
         let first = *vertices.first()?;
         let (min, max) = vertices
@@ -876,7 +997,10 @@ impl Capsule {
             .fold(0., f64::max);
         Some(Self {
             segment,
-            radius: (radius + rounding::of(rounding::size_of(vertices.iter().copied()))).next_up(),
+            radius: (radius
+                + geometry_rounding_mm
+                + rounding::of(rounding::size_of(vertices.iter().copied())))
+            .next_up(),
         })
     }
 }
@@ -910,15 +1034,26 @@ impl RobotState<'_> {
     ) -> Result<Option<RobotClearance>, RobotQueryError> {
         use golf::spaces::rounding;
         self.placements()?;
-        other.placements().map_err(|e| RobotQueryError { robot: 1, ..e })?;
-        for (robot, (state, growth)) in [(self, growth_mm), (other, other_growth_mm)].into_iter().enumerate() {
+        other
+            .placements()
+            .map_err(|e| RobotQueryError { robot: 1, ..e })?;
+        for (robot, (state, growth)) in [(self, growth_mm), (other, other_growth_mm)]
+            .into_iter()
+            .enumerate()
+        {
             if growth.len() != state.robot.links.len() {
-                return Err(RobotQueryError { robot, link: None,
-                    reason: "expected one growth distance per link" });
+                return Err(RobotQueryError {
+                    robot,
+                    link: None,
+                    reason: "expected one growth distance per link",
+                });
             }
             if let Some(link) = growth.iter().position(|g| !g.is_finite() || *g < 0.) {
-                return Err(RobotQueryError { robot, link: Some(link),
-                    reason: "growth must be nonnegative and finite" });
+                return Err(RobotQueryError {
+                    robot,
+                    link: Some(link),
+                    reason: "growth must be nonnegative and finite",
+                });
             }
         }
         let mut nearest: Option<RobotClearance> = None;
@@ -938,6 +1073,8 @@ impl RobotState<'_> {
                     &second.map(|p| p - origin),
                 );
                 let size = rounding::size_of(first.into_iter().chain(second))
+                    + self.rounding_size_mm
+                    + other.rounding_size_mm
                     + a.radius
                     + b.radius
                     + growth_mm[i]
@@ -951,8 +1088,15 @@ impl RobotState<'_> {
                     - other_growth_mm[j]
                     - allowance)
                     .next_down();
+                let bound = ((bound - self.position_rounding_mm).next_down()
+                    - other.position_rounding_mm)
+                    .next_down();
                 if !bound.is_finite() {
-                    return Err(RobotQueryError { robot: 0, link: Some(i), reason: "distance overflow" });
+                    return Err(RobotQueryError {
+                        robot: 0,
+                        link: Some(i),
+                        reason: "distance overflow",
+                    });
                 }
                 if nearest.is_none_or(|best| bound < best.distance_mm) {
                     nearest = Some(RobotClearance {
@@ -1025,6 +1169,76 @@ mod clearance_tests {
     }
 
     #[test]
+    fn sheets_curves_and_nearly_parallel_capsules_bound_scaled_translated_geometry() {
+        let mut largest_relative_slack: f64 = 0.;
+        for scale in [0.001, 1., 1000.] {
+            let facets = golf::facets::FacetBody::new(
+                vec![
+                    Vector3::new(-20., -2., 0.) * scale,
+                    Vector3::new(20., -2., 0.) * scale,
+                    Vector3::new(0., 2., 0.) * scale,
+                ],
+                vec![[0, 1, 2]],
+            )
+            .expect("triangle");
+            let sheet = Part::from_part(golf::part::from_facet_surface(facets).expect("sheet"))
+                .expect("part");
+            let parts = [
+                sheet,
+                Part::sphere(2. * scale, None).expect("sphere"),
+                Part::cylinder(2. * scale, 40. * scale, None).expect("cylinder"),
+            ];
+            for (kind, part) in parts.into_iter().enumerate() {
+                let robot = Robot::new("part", vec![part.snapshot()]).expect("enclosure");
+                for offset in [0., 1e6, 1073741824.] {
+                    for angle in [0., 1e-8] {
+                        let a = Location::translation(offset, 0., 0.).expect("pose");
+                        let shift = if kind == 0 {
+                            [offset, 0., 80. * scale]
+                        } else {
+                            [offset + 80. * scale, 0., 0.]
+                        };
+                        let b = (Location::translation(shift[0], shift[1], shift[2])
+                            .expect("pose")
+                            * Location::rotation(0., angle, 0.).expect("angle"))
+                        .expect("compose");
+                        let first = robot.state(&[], a).expect("state");
+                        let second = robot.state(&[], b).expect("state");
+                        let growth = scale;
+                        let bound = first
+                            .clearance(&[growth], &second, &[growth])
+                            .expect("clearance")
+                            .expect("geometry");
+                        let mut left = part.fork().expect("editable");
+                        let mut right = part.fork().expect("editable");
+                        left.move_by(&a).expect("place");
+                        right.move_by(&b).expect("place");
+                        let exact = left.distance_to(&right).expect("golf distance").distance;
+                        if angle == 0. {
+                            let expected = if kind == 0 { 80. * scale } else { 76. * scale };
+                            assert!(
+                                (exact - expected).abs() <= rounding::over(8, offset + 80. * scale),
+                                "reference distance {exact}, expected {expected}, kind {kind}"
+                            );
+                        }
+                        let grown = (exact - 2. * growth).max(0.);
+                        assert!(
+                            bound.distance_mm <= grown,
+                            "{} > {grown}, scale {scale}, offset {offset}, kind {kind}",
+                            bound.distance_mm
+                        );
+                        largest_relative_slack =
+                            largest_relative_slack.max((grown - bound.distance_mm) / scale);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "54 sheet/curve comparisons: maximum clearance slack / scale {largest_relative_slack} mm"
+        );
+    }
+
+    #[test]
     fn containment_and_grown_overlap_do_not_report_positive_clearance() {
         let large = Robot::new(
             "outer",
@@ -1055,6 +1269,7 @@ mod clearance_tests {
         assert!(a.clearance(&[-1.], &b, &[0.]).is_err());
     }
 }
+
 impl RobotState<'_> {
     /// Writes upper bounds on each link's point displacement between these states, in millimetres,
     /// without allocating.
@@ -1074,10 +1289,15 @@ impl RobotState<'_> {
     ) -> Result<(), RobotQueryError> {
         use golf::spaces::rounding;
         self.placements()?;
-        other.placements().map_err(|e| RobotQueryError { robot: 1, ..e })?;
+        other
+            .placements()
+            .map_err(|e| RobotQueryError { robot: 1, ..e })?;
         if !std::ptr::eq(self.robot, other.robot) || output_mm.len() != self.robot.links.len() {
-            return Err(RobotQueryError { robot: 0, link: None,
-                reason: "states must share a model and output must match its links" });
+            return Err(RobotQueryError {
+                robot: 0,
+                link: None,
+                reason: "states must share a model and output must match its links",
+            });
         }
         for (index, (link, result)) in self.robot.links.iter().zip(output_mm).enumerate() {
             let a = self.placements[index];
@@ -1092,12 +1312,20 @@ impl RobotState<'_> {
                 .iter()
                 .map(|p| (translation + b.vector(*p) - a.vector(*p)).length())
                 .fold(0., f64::max);
-            let size = rounding::size_of([a.position(), b.position()]) + link.reach_mm();
+            let size = self.rounding_size_mm + other.rounding_size_mm + link.reach_mm();
             *result = (maximum
+                + 2. * link.geometry_rounding_mm
                 + rounding::over(self.robot.links.len(), size))
             .next_up();
+            *result = ((*result + self.position_rounding_mm).next_up()
+                + other.position_rounding_mm)
+                .next_up();
             if !result.is_finite() {
-                return Err(RobotQueryError { robot: 0, link: Some(index), reason: "displacement overflow" });
+                return Err(RobotQueryError {
+                    robot: 0,
+                    link: Some(index),
+                    reason: "displacement overflow",
+                });
             }
         }
         Ok(())
@@ -1145,3 +1373,326 @@ mod containment_tests {
     }
 }
 
+#[cfg(test)]
+mod rounding_tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_joint_origins_keep_the_intermediate_coordinate_allowance() {
+        let mut robot = Robot::new("base", vec![]).expect("base");
+        let first = robot
+            .add_link(
+                0,
+                "far",
+                vec![],
+                RobotJoint {
+                    name: "out".into(),
+                    origin: Location::translation(1e9, 0., 0.).expect("finite"),
+                    kind: RobotJointKind::Fixed,
+                    axis: [0.; 3],
+                    limits: [0.; 2],
+                    speed_limit: 0.,
+                },
+            )
+            .expect("far frame");
+        robot
+            .add_link(
+                first,
+                "tip",
+                vec![Part::cuboid(2., 2., 2., None).expect("cube")],
+                RobotJoint {
+                    name: "back".into(),
+                    origin: Location::translation(-1e9, 0., 0.).expect("finite"),
+                    kind: RobotJointKind::Fixed,
+                    axis: [0.; 3],
+                    limits: [0.; 2],
+                    speed_limit: 0.,
+                },
+            )
+            .expect("tip");
+        let a = robot.state(&[], Location::IDENTITY).expect("pose");
+        let b = robot
+            .state(&[], Location::translation(1e-8, 0., 0.).expect("finite"))
+            .expect("pose");
+        let mut displacement = [0.; 3];
+        a.displacement_bounds(&b, &mut displacement).expect("bound");
+        assert_eq!(a.placements[2], b.placements[2]);
+        assert!(displacement[2] >= 1e-8);
+        assert!((displacement[2] - 1e-8).abs() <= rounding::over(8, 2e9));
+    }
+}
+
+#[cfg(test)]
+mod certificate_tests {
+    use super::*;
+
+    fn cancellation_model(multiplier: f64, upper_mm: f64) -> Result<Robot, RobotError> {
+        Robot::from_urdf(
+            &format!(
+                r#"<robot name="cancel">
+            <link name="base"/><link name="a"/><link name="b"/>
+            <link name="c"><collision><geometry><box size="0.001 0.001 0.001"/>
+            </geometry></collision></link>
+            <joint name="A" type="prismatic"><parent link="base"/><child link="a"/>
+            <limit lower="-1" upper="1" velocity="1"/></joint>
+            <joint name="B" type="prismatic"><parent link="base"/><child link="b"/>
+            <limit lower="-1" upper="1" velocity="1"/>
+            <mimic joint="A" multiplier="3" offset="-0.003"/></joint>
+            <joint name="C" type="prismatic"><parent link="base"/><child link="c"/>
+            <limit lower="-1" upper="{}" velocity="1"/>
+            <mimic joint="B" multiplier="{multiplier}"/></joint></robot>"#,
+                upper_mm / 1000.
+            ),
+            |_| panic!("no mesh"),
+        )
+    }
+
+    fn accepted_cancellation_model(multiplier: f64, upper_mm: f64) -> Option<Robot> {
+        match cancellation_model(multiplier, upper_mm) {
+            Ok(robot) => Some(robot),
+            Err(RobotError::Invalid { name, reason }) => {
+                assert_eq!(name, "C");
+                assert_eq!(reason, "mimic multiplier magnitude exceeds 1000000");
+                assert_eq!(multiplier, 1e16);
+                None
+            }
+            Err(error) => panic!("unexpected import error: {error}"),
+        }
+    }
+
+    #[test]
+    fn amplified_cancellation_displacement_is_bounded_or_rejected_by_name() {
+        let positions = ["1.00000000000000022", "1.00000000000000044"]
+            .map(|q| q.parse::<f64>().expect("finite position"));
+        for multiplier in [1e16, 1e6] {
+            let Some(robot) = accepted_cancellation_model(multiplier, 1000.) else {
+                continue;
+            };
+            let a = robot
+                .state(&positions[..1], Location::IDENTITY)
+                .expect("first pose");
+            let b = robot
+                .state(&positions[1..], Location::IDENTITY)
+                .expect("second pose");
+            let mut displacement = [0.; 4];
+            a.displacement_bounds(&b, &mut displacement).expect("bound");
+            let exact = 3. * (positions[1] - positions[0]) * multiplier;
+            assert!(displacement[3] >= exact);
+        }
+    }
+
+    #[test]
+    fn amplified_cancellation_clearance_is_bounded_or_rejected_by_name() {
+        let q = "1.00000000000000022"
+            .parse::<f64>()
+            .expect("finite position");
+        for multiplier in [1e16, 1e6] {
+            let Some(robot) = accepted_cancellation_model(multiplier, 1000.) else {
+                continue;
+            };
+            let a = robot.state(&[q], Location::IDENTITY).expect("pose");
+            let obstacle = Robot::new("cube", vec![Part::cuboid(1., 1., 1., None).expect("cube")])
+                .expect("obstacle");
+            let other = obstacle.state(&[], Location::IDENTITY).expect("origin");
+            let clearance = a
+                .clearance(&[0.; 4], &other, &[0.])
+                .expect("query")
+                .expect("geometry");
+            let exact_gap = (3. * (q - 1.) * multiplier - 1.).max(0.);
+            assert!(clearance.distance_mm <= exact_gap);
+        }
+    }
+
+    #[test]
+    fn amplified_cancellation_limit_violation_is_rejected() {
+        let q = "1.00000000000000067"
+            .parse::<f64>()
+            .expect("finite position");
+        for multiplier in [1e16, 1e6] {
+            let Some(robot) = accepted_cancellation_model(multiplier, 18. * (multiplier / 1e16))
+            else {
+                continue;
+            };
+            assert!(matches!(
+                robot.state(&[q], Location::IDENTITY),
+                Err(RobotError::Query(RobotQueryError {
+                    link: Some(3),
+                    reason: "position uncertainty cannot certify joint limits",
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[test]
+    fn multiplier_limit_accepts_boundary_and_rejects_adjacent_values() {
+        for multiplier in [-1e6_f64, 1e6] {
+            assert!(cancellation_model(multiplier, 1000.).is_ok());
+            let outside = multiplier.abs().next_up().copysign(multiplier);
+            assert!(matches!(cancellation_model(outside, 1000.),
+                Err(RobotError::Invalid { name, reason:
+                    "mimic multiplier magnitude exceeds 1000000" }) if name == "C"));
+        }
+    }
+
+    #[test]
+    fn repeated_permitted_multipliers_propagate_cancelled_operand_uncertainty() {
+        let mut robot = cancellation_model(1e6, 1000.).expect("permitted multiplier");
+        for (name, multiplier) in [("D", 1e6), ("E", 1e4)] {
+            let target = robot.links.len() - 1;
+            let index = robot
+                .add_link(
+                    0,
+                    name,
+                    vec![Part::cuboid(1., 1., 1., None).expect("cube")],
+                    RobotJoint {
+                        name: name.into(),
+                        origin: Location::IDENTITY,
+                        kind: RobotJointKind::Prismatic,
+                        axis: [1., 0., 0.],
+                        limits: [-1e20, 1e20],
+                        speed_limit: 1.,
+                    },
+                )
+                .expect("dependent joint");
+            robot.links[index].mimic = Some(RobotMimic {
+                target,
+                multiplier,
+                offset: 0.,
+            });
+            robot.links[index].position_index = None;
+            robot.joint_count -= 1;
+            robot.mimic_order.push(index);
+        }
+        let q = 1_f64.next_up();
+        let a = robot.state(&[q], Location::IDENTITY).expect("first pose");
+        let b = robot
+            .state(&[q.next_up()], Location::IDENTITY)
+            .expect("second pose");
+        let mut displacement = [0.; 6];
+        a.displacement_bounds(&b, &mut displacement).expect("bound");
+        let exact = 3. * (q.next_up() - q) * 1e16;
+        assert!(displacement[5] >= exact);
+        // An error in B's converted offset reaches E even when B's rounded position is zero.
+        let zero = robot
+            .state(&[1.], Location::IDENTITY)
+            .expect("cancellation");
+        assert!(zero.joint_rounding[5] >= robot.links[2].mimic_rounding[1] * 1e16);
+        let obstacle = Robot::new(
+            "obstacle",
+            vec![Part::cuboid(1., 1., 1., None).expect("cube")],
+        )
+        .expect("model");
+        let origin = obstacle.state(&[], Location::IDENTITY).expect("origin");
+        assert!(
+            a.clearance(&[0.; 6], &origin, &[0.])
+                .expect("query")
+                .expect("geometry")
+                .distance_mm
+                <= 3. * (q - 1.) * 1e16 - 1.
+        );
+    }
+
+    #[test]
+    fn large_unwrapped_angles_preserve_displacement_and_speed_certificates() {
+        let mut robot = Robot::new("base", vec![]).expect("base");
+        robot
+            .add_link(
+                0,
+                "box",
+                vec![Part::cuboid(20., 2., 2., None).expect("box")],
+                RobotJoint {
+                    name: "spin".into(),
+                    origin: Location::IDENTITY,
+                    kind: RobotJointKind::Revolute,
+                    axis: [0., 0., 1.],
+                    limits: [-f64::MAX, f64::MAX],
+                    speed_limit: 1.,
+                },
+            )
+            .expect("continuous joint");
+        let speed = robot.speed_bounds(BaseSpeed::default()).expect("speed");
+        for angle in [360000000000_f64, 360000000000000000., 360000000000000.] {
+            let next = angle.next_up();
+            let delta = next - angle;
+            let a = robot
+                .state(&[angle], Location::IDENTITY)
+                .expect("large angle");
+            let b = robot
+                .state(&[next], Location::IDENTITY)
+                .expect("adjacent angle");
+            let exact = 2. * 101_f64.sqrt() * (delta.to_radians() / 2.).sin().abs();
+            let mut displacement = [0.; 2];
+            a.displacement_bounds(&b, &mut displacement).expect("bound");
+            assert!(displacement[1] >= exact, "{} < {exact}", displacement[1]);
+            assert!((displacement[1] - exact).abs() <= rounding::over(128, 20.));
+            let point = Vector3::new(10., 1., 1.);
+            let motion = (a.placements[1].point(point) - b.placements[1].point(point)).length();
+            assert!(motion / delta <= speed[1]);
+        }
+        for angle in [-f64::MAX, f64::MAX, -360000000000000000.] {
+            let a = robot
+                .state(&[angle], Location::IDENTITY)
+                .expect("finite angle");
+            let b = robot
+                .state(&[angle % DEGREES_PER_TURN], Location::IDENTITY)
+                .expect("phase");
+            assert_eq!(a.placements, b.placements);
+            assert_eq!(a.joint_positions[1], angle);
+        }
+    }
+
+    #[test]
+    fn mesh_motion_uses_only_vertices_referenced_by_triangles() {
+        let facets = golf::facets::FacetBody::new(
+            vec![
+                Vector3::ZERO,
+                Vector3::X,
+                Vector3::Y,
+                Vector3::new(1000., 0., 0.),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .expect("triangle with unused point");
+        let part =
+            Part::from_part(golf::part::from_facet_surface(facets).expect("sheet")).expect("part");
+        let robot = Robot::new("triangle", vec![part]).expect("robot");
+        let a = robot.state(&[], Location::IDENTITY).expect("origin");
+        let b = robot
+            .state(&[], Location::rotation(0., 0., 180.).expect("turn"))
+            .expect("rotated");
+        let mut displacement = [0.];
+        a.displacement_bounds(&b, &mut displacement).expect("bound");
+        assert!(displacement[0] >= 2.);
+        assert!((displacement[0] - 2.).abs() <= rounding::over(16, 2.));
+        assert!((robot.links[0].reach_mm() - 1.).abs() <= rounding::over(8, 1.));
+    }
+}
+
+#[cfg(test)]
+mod exact_mimic_tests {
+    use super::*;
+
+    #[test]
+    fn identity_mimics_certify_exact_limit_positions() {
+        for multiplier in [-1., 1.] {
+            let xml = format!(
+                r#"<robot name="identity">
+                <link name="base"/><link name="a"/><link name="b"/>
+                <joint name="A" type="prismatic"><parent link="base"/><child link="a"/>
+                <limit lower="0" upper="1" velocity="1"/></joint>
+                <joint name="B" type="prismatic"><parent link="base"/><child link="b"/>
+                <limit lower="-1" upper="1" velocity="1"/>
+                <mimic joint="A" multiplier="{multiplier}"/></joint></robot>"#
+            );
+            let robot = Robot::from_urdf(&xml, |_| panic!("no meshes")).expect("identity mimic");
+            for q in [0., 1000.] {
+                let state = robot
+                    .state(&[q], Location::IDENTITY)
+                    .expect("exact limit pose");
+                assert_eq!(state.joint_positions[2], multiplier * q);
+                assert_eq!(state.joint_rounding[2], 0.);
+            }
+        }
+    }
+}

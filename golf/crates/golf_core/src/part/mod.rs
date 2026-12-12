@@ -90,6 +90,7 @@ pub use checked::Supports;
 pub use checked::ToleranceEvent;
 pub use checked::ToleranceEvent as ToleranceChange;
 pub use checked::ValidationWarning;
+pub use facets::from_facet_surface;
 pub use facets::from_facets;
 pub use input::check_input_frame;
 pub use input::check_loop;
