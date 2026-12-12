@@ -45,3 +45,6 @@ slider blocked by a stop, explicit contact permissions, and invalid inputs.
   joint angles and angular rates convert from radians to degrees. A custom resolver handles URIs.
 - Robot geometry must have certified face enclosures. Unsupported geometry returns a named error;
   display tessellation is not used as a certificate. Empty links represent frames without geometry.
+- `RobotState::update` composes parent, joint origin, then joint motion. Its successful path does
+  not allocate. Invalid positions or overflow invalidate the state until a successful update.
+  The immutable model outlives every state and cannot change underneath it.

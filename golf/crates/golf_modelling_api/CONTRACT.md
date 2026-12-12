@@ -49,6 +49,8 @@
 
 ## Placement
 
+- `Location::from(Rigid<Isometry3>)` preserves an already validated rigid pose without allocation.
+
 - `Location::rotation(x, y, z)` turns about x, then about the turned y, then about the turned z, in
   degrees, as build123d's `Rot` does. `a * b` moves by `b`, then by `a`.
 - An `Axis` and a `Plane` have unit directions; a zero direction, or a plane's x direction along its

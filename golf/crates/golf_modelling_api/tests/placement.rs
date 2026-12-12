@@ -136,3 +136,11 @@ fn a_location_rejects_nonfinite_inputs_and_overflowing_products() {
         ErrorKind::InvalidArgument
     );
 }
+
+#[test]
+fn a_validated_rigid_pose_converts_without_changing_the_transform() {
+    let location = (Location::translation(1e6, -12., 3.).expect("finite translation")
+        * Location::rotation(30., -45., 80.).expect("finite rotation"))
+    .expect("composition");
+    assert_eq!(Location::from(location.pose()), location);
+}

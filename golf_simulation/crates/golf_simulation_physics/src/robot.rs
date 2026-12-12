@@ -5,14 +5,21 @@ SPDX-License-Identifier: MIT OR Apache-2.0 */
 
 mod urdf;
 
+/// One complete turn in degrees.
+const DEGREES_PER_TURN: f64 = 360.;
+
 use golf::modelling_api::Location;
 use golf::modelling_api::ModelError;
 use golf::modelling_api::Part;
 use golf::spaces::Vector3;
+use golf::spaces::rounding;
 
 /// A robot input or geometry operation that could not be accepted.
 #[derive(Debug, thiserror::Error)]
 pub enum RobotError {
+    /// A state could not be initialized with the supplied positions.
+    #[error(transparent)]
+    Query(#[from] RobotQueryError),
     /// A named link, joint, or query has an invalid input.
     #[error("{name}: {reason}")]
     Invalid {
@@ -49,6 +56,18 @@ impl RobotError {
             reason,
         }
     }
+}
+
+/// An allocation-free query failure; resolve names through the affected robot's links outside the query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("robot {robot}, link {link:?}: {reason}")]
+pub struct RobotQueryError {
+    /// Zero for the receiver, one for the other state in a two-state query.
+    pub robot: usize,
+    /// Link index, also identifying its connecting joint; `None` for a whole-query failure.
+    pub link: Option<usize>,
+    /// The input requirement or arithmetic operation that failed.
+    pub reason: &'static str,
 }
 
 /// How a child link moves in its joint frame.
@@ -98,6 +117,7 @@ pub struct RobotLink {
     joint: Option<RobotJoint>,
     position_index: Option<usize>,
     mimic: Option<RobotMimic>,
+    mimic_rounding: [f64; 2],
     vertices: Vec<Vector3>,
 }
 
@@ -175,6 +195,7 @@ impl RobotLink {
             joint: None,
             position_index: None,
             mimic: None,
+            mimic_rounding: [0.; 2],
             vertices,
         })
     }
@@ -196,6 +217,7 @@ impl RobotLink {
 pub struct Robot {
     links: Vec<RobotLink>,
     joint_count: usize,
+    mimic_order: Vec<usize>,
 }
 
 impl Robot {
@@ -207,6 +229,7 @@ impl Robot {
         Ok(Self {
             links: vec![RobotLink::new(name, parts)?],
             joint_count: 0,
+            mimic_order: Vec::new(),
         })
     }
 
@@ -326,5 +349,219 @@ mod tests {
             .expect("mesh bounds");
         assert_eq!(bounds.min, Vector3::new(1000., 0., 0.));
         assert_eq!(bounds.max, Vector3::new(3000., 2000., 0.));
+    }
+}
+
+/// Reusable placements belonging to one immutable robot model.
+/// Updates allocate no memory, including failures; a failed update invalidates the state until the next
+/// successful update.
+pub struct RobotState<'a> {
+    robot: &'a Robot,
+    placements: Vec<Location>,
+    joint_positions: Vec<f64>,
+    joint_rounding: Vec<f64>,
+    valid: bool,
+}
+
+impl Robot {
+    /// Allocates reusable storage and places the robot at the supplied joint positions and base.
+    ///
+    /// # Errors
+    /// The errors of [`RobotState::update`].
+    pub fn state(&self, positions: &[f64], base: Location) -> Result<RobotState<'_>, RobotError> {
+        let mut state = RobotState {
+            robot: self,
+            placements: vec![Location::IDENTITY; self.links.len()],
+            joint_positions: vec![0.; self.links.len()],
+            joint_rounding: vec![0.; self.links.len()],
+            valid: false,
+        };
+        state.update(positions, base)?;
+        Ok(state)
+    }
+}
+
+impl RobotState<'_> {
+    /// Replaces all link placements without allocating.
+    /// Positions follow [`RobotLink::position_index`], in degrees or millimetres.
+    ///
+    /// # Errors
+    /// [`RobotQueryError`] for a wrong count, positions outside limits, or coordinate overflow.
+    pub fn update(&mut self, positions: &[f64], base: Location) -> Result<(), RobotQueryError> {
+        use golf::spaces::Isometry3;
+        use golf::spaces::Rotation3;
+        self.valid = false;
+        if positions.len() != self.robot.joint_count {
+            return Err(RobotQueryError { robot: 0, link: None,
+                reason: "expected one position per independent joint" });
+        }
+        self.robot.links.iter().zip(&mut self.joint_positions).for_each(|(link, value)| {
+            *value = link.position_index.map_or(0., |i| positions[i]);
+        });
+        self.joint_rounding.fill(0.);
+        for &index in &self.robot.mimic_order {
+            if let Some(mimic) = self.robot.links[index].mimic {
+                let target = self.joint_positions[mimic.target];
+                let target_error = self.joint_rounding[mimic.target];
+                let [multiplier_error, offset_error] = self.robot.links[index].mimic_rounding;
+                // FMA rounds once, including when the product and offset cancel.
+                let position = mimic.multiplier.mul_add(target, mimic.offset);
+                let target_term = if target_error == 0. || mimic.multiplier == 0. {
+                    0.
+                } else {
+                    (mimic.multiplier.abs() * target_error).next_up()
+                };
+                let multiplier_term = if multiplier_error == 0. {
+                    0.
+                } else {
+                    (multiplier_error * (target.abs() + target_error).next_up()).next_up()
+                };
+                let evaluation_error = if target == 0.
+                    || mimic.multiplier == 0.
+                    || (mimic.offset == 0. && mimic.multiplier.abs() == 1.)
+                {
+                    0.
+                } else {
+                    rounding::of(position.abs()).next_up()
+                };
+                let error = target_term + multiplier_term + offset_error + evaluation_error;
+                self.joint_positions[index] = position;
+                self.joint_rounding[index] = if error == 0. {
+                    0.
+                } else {
+                    (error + rounding::over(4, error)).next_up()
+                };
+            }
+        }
+        for (index, link) in self.robot.links.iter().enumerate() {
+            let placement = match (&link.joint, link.parent) {
+                (Some(joint), Some(parent)) => {
+                    let position = self.joint_positions[index];
+                    let error = self.joint_rounding[index];
+                    if !error.is_finite()
+                        || (error != 0.
+                            && ((position - error).next_down() < joint.limits[0]
+                                || (position + error).next_up() > joint.limits[1]))
+                    {
+                        return Err(RobotQueryError {
+                            robot: 0,
+                            link: Some(index),
+                            reason: "position uncertainty cannot certify joint limits",
+                        });
+                    }
+                    if !position.is_finite()
+                        || position < joint.limits[0]
+                        || position > joint.limits[1]
+                    {
+                        return Err(RobotQueryError { robot: 0, link: Some(index),
+                            reason: "position is not finite or outside limits" });
+                    }
+                    let axis = Vector3::from_array(joint.axis);
+                    let motion = match joint.kind {
+                        RobotJointKind::Fixed => Isometry3::IDENTITY,
+                        RobotJointKind::Revolute => Isometry3::from_rotation(
+                            Rotation3::from_axis_angle(
+                                axis,
+                                (position % DEGREES_PER_TURN).to_radians(),
+                            ),
+                        ),
+                        RobotJointKind::Prismatic => Isometry3::from_translation(axis * position),
+                    };
+                    let compose = || {
+                        let frame = self.placements[parent].pose().compose(joint.origin.pose())?;
+                        frame.compose(golf::spaces::Rigid::new(motion)?)
+                    };
+                    Location::from(compose().map_err(|_: golf::spaces::PlacementError| RobotQueryError {
+                        robot: 0, link: Some(index), reason: "invalid or overflowing placement",
+                    })?)
+                }
+                _ => base,
+            };
+            self.placements[index] = placement;
+        }
+        self.valid = true;
+        Ok(())
+    }
+
+    /// Placements in [`Robot::links`] order, transforming the original link geometry into world coordinates.
+    ///
+    /// # Errors
+    /// [`RobotQueryError`] after an unsuccessful update.
+    pub fn placements(&self) -> Result<&[Location], RobotQueryError> {
+        if !self.valid {
+            return Err(RobotQueryError { robot: 0, link: None, reason: "the last update failed" });
+        }
+        Ok(&self.placements)
+    }
+}
+
+#[cfg(test)]
+mod kinematics_tests {
+    use golf::spaces::rounding;
+
+    use super::*;
+
+    #[test]
+    fn branching_tree_composes_origins_before_motion_and_reuses_storage() {
+        let mut robot = Robot::new("base", vec![]).expect("base frame");
+        let arm = robot
+            .add_link(
+                0,
+                "arm",
+                vec![],
+                RobotJoint {
+                    name: "shoulder".into(),
+                    origin: Location::translation(10., 0., 0.).expect("finite"),
+                    kind: RobotJointKind::Revolute,
+                    axis: [0., 0., 2.],
+                    limits: [-180., 180.],
+                    speed_limit: 30.,
+                },
+            )
+            .expect("shoulder");
+        robot
+            .add_link(
+                arm,
+                "tip",
+                vec![],
+                RobotJoint {
+                    name: "slide".into(),
+                    origin: Location::translation(20., 0., 0.).expect("finite"),
+                    kind: RobotJointKind::Prismatic,
+                    axis: [1., 0., 0.],
+                    limits: [0., 10.],
+                    speed_limit: 2.,
+                },
+            )
+            .expect("slider");
+        robot
+            .add_link(
+                0,
+                "fixed",
+                vec![],
+                RobotJoint {
+                    name: "mount".into(),
+                    origin: Location::translation(0., 0., 5.).expect("finite"),
+                    kind: RobotJointKind::Fixed,
+                    axis: [1., 0., 0.],
+                    limits: [0., 0.],
+                    speed_limit: 0.,
+                },
+            )
+            .expect("fixed branch");
+        let base = Location::translation(1e6, 0., 0.).expect("finite");
+        let mut state = robot.state(&[0., 0.], base).expect("initial pose");
+        let address = state.placements().expect("valid").as_ptr();
+        state.update(&[90., 3.], base).expect("valid pose");
+        assert_eq!(address, state.placements().expect("valid").as_ptr());
+        let positions = state.placements().expect("valid");
+        let expected = Vector3::new(1e6 + 10., 23., 0.);
+        assert!((positions[2].position() - expected).length() <= rounding::of(1e6));
+        assert_eq!(positions[3].position(), Vector3::new(1e6, 0., 5.));
+        assert!(state.update(&[90., 11.], base).is_err());
+        assert!(state.placements().is_err());
+        state
+            .update(&[-90., 0.], base)
+            .expect("recovers after failure");
     }
 }

@@ -153,6 +153,12 @@ impl Location {
     }
 }
 
+impl From<Rigid<Isometry3>> for Location {
+    fn from(pose: Rigid<Isometry3>) -> Self {
+        Self(pose)
+    }
+}
+
 /// `a * b` moves by `b`, then by `a`.
 impl Mul for Location {
     type Output = Result<Location>;
