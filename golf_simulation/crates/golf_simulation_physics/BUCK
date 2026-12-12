@@ -16,6 +16,7 @@ rust_library(
     doc_link_style = "static",
     edition = "2024",
     deps = [
+        "third_party//rust:roxmltree",
         "oss//golf:golf",
         "third_party//rust:rapier3d-f64",
         "third_party//rust:base64",

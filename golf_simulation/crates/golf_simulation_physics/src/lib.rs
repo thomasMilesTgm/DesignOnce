@@ -66,6 +66,7 @@ mod assembly;
 mod geometry;
 mod motion;
 mod recording;
+pub mod robot;
 mod simulation;
 
 pub use assembly::AssemblyFrame;

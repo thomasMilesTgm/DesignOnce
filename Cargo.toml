@@ -38,6 +38,7 @@ version = "0.2.0"
 # dependency, except dev-dependencies on this workspace's crates (see below), so each one needs an
 # entry here.
 [workspace.dependencies]
+roxmltree = "0.21"
 anyhow = "1.0.104"
 # A crate that can be published has a version here, as crates.io needs one for each path
 # dependency: [workspace.package]'s, or the crate's own (`bargo lint`'s workspace_versions checks

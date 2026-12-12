@@ -24,6 +24,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(buck_build)'] }
 # Third party
 base64 = { workspace = true }
 rapier3d-f64 = { workspace = true }
+roxmltree = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 

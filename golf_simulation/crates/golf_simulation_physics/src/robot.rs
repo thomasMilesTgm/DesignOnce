@@ -1,0 +1,330 @@
+/* Copyright (C) 2026 Admix Pty. Ltd.
+SPDX-License-Identifier: MIT OR Apache-2.0 */
+
+//! Kinematic trees of CAD parts, with conservative motion and separation queries.
+
+mod urdf;
+
+use golf::modelling_api::Location;
+use golf::modelling_api::ModelError;
+use golf::modelling_api::Part;
+use golf::spaces::Vector3;
+
+/// A robot input or geometry operation that could not be accepted.
+#[derive(Debug, thiserror::Error)]
+pub enum RobotError {
+    /// A named link, joint, or query has an invalid input.
+    #[error("{name}: {reason}")]
+    Invalid {
+        /// The link, joint, or query name.
+        name: String,
+        /// The input requirement that was not met.
+        reason: &'static str,
+    },
+    /// Golf could not construct or place a named link's geometry.
+    #[error("link {name}: {source}")]
+    Geometry {
+        /// The link name.
+        name: String,
+        /// The underlying golf error.
+        source: ModelError,
+    },
+    /// A URDF or mesh file could not be read.
+    #[error("{name}: {source}")]
+    Io {
+        /// The link or file name.
+        name: String,
+        /// The file error.
+        source: std::io::Error,
+    },
+    /// The URDF is not well-formed XML.
+    #[error(transparent)]
+    Xml(#[from] roxmltree::Error),
+}
+
+impl RobotError {
+    fn invalid(name: &str, reason: &'static str) -> Self {
+        Self::Invalid {
+            name: name.into(),
+            reason,
+        }
+    }
+}
+
+/// How a child link moves in its joint frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RobotJointKind {
+    /// The child keeps its joint origin placement.
+    Fixed,
+    /// Rotation about the axis, with positions and rates in degrees and degrees per second.
+    Revolute,
+    /// Translation along the axis, with positions and rates in millimetres and millimetres per second.
+    Prismatic,
+}
+
+/// A child's zero placement and permitted motion relative to its parent.
+#[derive(Clone, Debug)]
+pub struct RobotJoint {
+    /// Unique within the robot.
+    pub name: String,
+    /// The joint frame in its parent link, in millimetres.
+    pub origin: Location,
+    /// The permitted motion.
+    pub kind: RobotJointKind,
+    /// A nonzero direction in the joint frame; construction normalizes it.
+    pub axis: [f64; 3],
+    /// Inclusive limits, in degrees or millimetres. Fixed joints require `[0, 0]`.
+    pub limits: [f64; 2],
+    /// Nonnegative finite rate, in degrees/s or mm/s. Fixed joints require zero.
+    pub speed_limit: f64,
+}
+
+/// A dependent joint's position equals `multiplier * target_position + offset`.
+#[derive(Clone, Copy, Debug)]
+pub struct RobotMimic {
+    /// Link index whose joint supplies the target position.
+    pub target: usize,
+    /// Multiplier in the dependent joint's units per target joint unit.
+    pub multiplier: f64,
+    /// Offset in degrees or millimetres, according to the dependent joint kind.
+    pub offset: f64,
+}
+
+/// One link's geometry and connection in a robot tree.
+pub struct RobotLink {
+    name: String,
+    parts: Vec<Part>,
+    parent: Option<usize>,
+    joint: Option<RobotJoint>,
+    position_index: Option<usize>,
+    mimic: Option<RobotMimic>,
+    vertices: Vec<Vector3>,
+}
+
+impl RobotLink {
+    /// The link's unique name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// CAD parts expressed in the link frame, in millimetres.
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+    /// The parent link index, or `None` for the base.
+    pub fn parent(&self) -> Option<usize> {
+        self.parent
+    }
+    /// The connecting joint, or `None` for the base.
+    pub fn joint(&self) -> Option<&RobotJoint> {
+        self.joint.as_ref()
+    }
+    /// The independent joint's position index; fixed and mimic joints and the base have none.
+    pub fn position_index(&self) -> Option<usize> {
+        self.position_index
+    }
+
+    /// The dependent position relationship, when this link has a mimic joint.
+    pub fn mimic(&self) -> Option<RobotMimic> {
+        self.mimic
+    }
+
+    /// An upper bound on distance from the link origin to its geometry, in millimetres.
+    pub fn reach_mm(&self) -> f64 {
+        self.vertices.iter().map(|p| p.length()).fold(0., f64::max)
+    }
+
+    fn new(name: &str, parts: Vec<Part>) -> Result<Self, RobotError> {
+        if name.is_empty() {
+            return Err(RobotError::invalid(name, "empty link name"));
+        }
+        let mut vertices = Vec::new();
+        for part in &parts {
+            if part.part().faces().next().is_none() {
+                return Err(RobotError::invalid(name, "part has no faces"));
+            }
+            for (key, _) in part.part().faces() {
+                let face = part
+                    .part()
+                    .face(key)
+                    .map_err(|_| RobotError::invalid(name, "invalid face"))?;
+                let bounds = face
+                    .enclosing_bounds_local()
+                    .ok_or_else(|| RobotError::invalid(name, "face has no certified enclosure"))?;
+                let placement = face
+                    .body_placement()
+                    .map_err(|_| RobotError::invalid(name, "invalid body placement"))?
+                    .rigid();
+                vertices.extend((0..8).map(|i| {
+                    placement.transform_point(Vector3::from_array(std::array::from_fn(|axis| {
+                        if i & (1 << axis) == 0 {
+                            bounds.min[axis]
+                        } else {
+                            bounds.max[axis]
+                        }
+                    })))
+                }));
+            }
+        }
+        if vertices.iter().any(|p| !p.is_finite()) {
+            return Err(RobotError::invalid(name, "non-finite enclosure"));
+        }
+        Ok(Self {
+            name: name.into(),
+            parts,
+            parent: None,
+            joint: None,
+            position_index: None,
+            mimic: None,
+            vertices,
+        })
+    }
+}
+
+/// A tree whose links contain golf parts; no dynamics world is allocated.
+/// Lengths use millimetres and angles use degrees.
+///
+/// # Examples
+///
+/// ```
+/// use golf::modelling_api::Part;
+/// use golf_simulation_physics::robot::Robot;
+/// let base = Part::cuboid(10., 10., 10., None)?;
+/// let robot = Robot::new("base", vec![base])?;
+/// assert_eq!(robot.links().len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub struct Robot {
+    links: Vec<RobotLink>,
+    joint_count: usize,
+}
+
+impl Robot {
+    /// A base link containing `parts` in its local frame. Empty geometry represents a frame-only link.
+    ///
+    /// # Errors
+    /// [`RobotError::Invalid`] for empty names or geometry without certified face enclosures.
+    pub fn new(name: &str, parts: Vec<Part>) -> Result<Self, RobotError> {
+        Ok(Self {
+            links: vec![RobotLink::new(name, parts)?],
+            joint_count: 0,
+        })
+    }
+
+    /// Appends a child to an existing parent and returns its link index.
+    /// Moving joints consume positions in insertion order.
+    ///
+    /// # Errors
+    /// [`RobotError::Invalid`] for duplicate names, missing parents, invalid joint limits, axes, rates, or geometry.
+    pub fn add_link(
+        &mut self,
+        parent: usize,
+        name: &str,
+        parts: Vec<Part>,
+        mut joint: RobotJoint,
+    ) -> Result<usize, RobotError> {
+        if parent >= self.links.len() || self.links.iter().any(|link| link.name == name) {
+            return Err(RobotError::invalid(
+                name,
+                "missing parent or duplicate link name",
+            ));
+        }
+        if joint.name.is_empty()
+            || self
+                .links
+                .iter()
+                .filter_map(|l| l.joint.as_ref())
+                .any(|j| j.name == joint.name)
+        {
+            return Err(RobotError::invalid(
+                &joint.name,
+                "empty or duplicate joint name",
+            ));
+        }
+        if !joint.speed_limit.is_finite()
+            || joint.speed_limit < 0.
+            || joint.limits.iter().any(|v| !v.is_finite())
+            || joint.limits[0] > joint.limits[1]
+            || (joint.kind == RobotJointKind::Fixed
+                && (joint.limits != [0., 0.] || joint.speed_limit != 0.))
+        {
+            return Err(RobotError::invalid(
+                &joint.name,
+                "invalid position or speed limits",
+            ));
+        }
+        let axis = Vector3::from_array(joint.axis)
+            .try_normalize()
+            .filter(|a| a.is_finite())
+            .ok_or_else(|| RobotError::invalid(&joint.name, "axis must be finite and nonzero"))?;
+        joint.axis = axis.to_array();
+        let mut link = RobotLink::new(name, parts)?;
+        link.parent = Some(parent);
+        if joint.kind != RobotJointKind::Fixed {
+            link.position_index = Some(self.joint_count);
+            self.joint_count += 1;
+        }
+        link.joint = Some(joint);
+        let index = self.links.len();
+        self.links.push(link);
+        Ok(index)
+    }
+
+    /// Links in insertion order, with every parent before its children.
+    pub fn links(&self) -> &[RobotLink] {
+        &self.links
+    }
+    /// The number of independent input positions, excluding fixed and mimic joints.
+    pub fn joint_count(&self) -> usize {
+        self.joint_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn joint(kind: RobotJointKind) -> RobotJoint {
+        RobotJoint {
+            name: "joint".into(),
+            origin: Location::IDENTITY,
+            kind,
+            axis: [0., 0., 1.],
+            limits: [-90., 90.],
+            speed_limit: 30.,
+        }
+    }
+
+    #[test]
+    fn construction_rejects_named_invalid_connections_without_changing_tree() {
+        let mut robot = Robot::new("base", vec![]).expect("empty base frame is valid");
+        let mut invalid = joint(RobotJointKind::Revolute);
+        invalid.limits = [1., -1.];
+        assert!(matches!(robot.add_link(0, "arm", vec![], invalid),
+            Err(RobotError::Invalid { name, .. }) if name == "joint"));
+        assert_eq!(robot.joint_count(), 0);
+        assert_eq!(robot.links().len(), 1);
+        assert!(
+            matches!(robot.add_link(7, "arm", vec![], joint(RobotJointKind::Revolute)),
+            Err(RobotError::Invalid { name, .. }) if name == "arm")
+        );
+    }
+
+    #[test]
+    fn urdf_selects_collision_meshes_and_applies_units_and_origin() {
+        let xml = r#"<robot name="r"><link name="base">
+            <visual><geometry><mesh filename="unused"/></geometry></visual>
+            <collision><origin xyz="1 0 0"/><geometry><mesh filename="selected" scale="2 2 2"/></geometry></collision>
+            </link></robot>"#;
+        let stl = b"solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
+        let robot = Robot::from_urdf(xml, |name| {
+            assert_eq!(name, "selected");
+            Ok(stl.to_vec())
+        })
+        .expect("triangle mesh imports");
+        let bounds = robot.links()[0].parts()[0]
+            .bounding_box()
+            .expect("mesh bounds");
+        assert_eq!(bounds.min, Vector3::new(1000., 0., 0.));
+        assert_eq!(bounds.max, Vector3::new(3000., 2000., 0.));
+    }
+}

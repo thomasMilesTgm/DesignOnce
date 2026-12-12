@@ -1654,6 +1654,7 @@ dependencies = [
  "base64 0.22.1",
  "golf",
  "rapier3d-f64",
+ "roxmltree",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -2556,6 +2557,7 @@ dependencies = [
  "rayon",
  "rmp-serde",
  "robust",
+ "roxmltree",
  "rustfix",
  "rustix",
  "serde",
