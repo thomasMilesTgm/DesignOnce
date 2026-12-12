@@ -10,7 +10,7 @@
   near enough to hold the nearest points, a local minimum of the faces' distance near them, settling
   where faces touch at a tangent too; it gives the least. A projection that fails is an error. Of
   pairs as near as each other, it names the faces whose normals lie most along the line between the
-  points.
+  points. Mesh sheets retain their finite triangle extents during refinement.
 - `contacts` gives the state of two parts, their nearest points, what they enclose together, each
   pair of their faces within a distance of each other on their faces or whose shapes overlap, and a
   `Warning` for each pair of faces measured on the meshes, left out, or whose nearest points did not

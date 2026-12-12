@@ -203,9 +203,10 @@ fn touching_parts_whose_intersection_fails_and_whose_meshes_enclose_nothing_are_
         })
     );
     assert_eq!(
-        (c.state, c.nearest.distance, c.warnings),
-        (State::Unclear, 0., Vec::<String>::new())
+        (c.state, c.warnings),
+        (State::Unclear, Vec::<String>::new())
     );
+    assert!(c.nearest.distance.abs() <= golf_spaces::rounding::of(20.));
 }
 
 #[test]

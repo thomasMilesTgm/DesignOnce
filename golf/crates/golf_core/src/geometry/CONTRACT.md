@@ -146,6 +146,11 @@ parameter-space values and refreshes their boundary bindings.
   and edge plans, binding them to the moved records. World-space bounds, measures and face meshes
   are made again. Metadata changes preserve compatible numerical payloads and bind domain IDs to the
   replacement records.
+
+- `FaceQuery::holds` checks the face's domain within its tolerance. For mesh faces, the evaluated
+  point must lie on the triangles. Only the face's boundary loops count as boundary, not internal
+  triangle edges. An invalid domain returns an error for mesh and parametric faces alike.
+
 - `FaceQuery::point_inside` gives a point inside the face in the part's frame, or `None`, as for a
   mesh face; it gives the domain's error where the domain cannot be made. `point_inside_local` gives
   the point in the body's frame, and `None` also where the domain cannot be made;

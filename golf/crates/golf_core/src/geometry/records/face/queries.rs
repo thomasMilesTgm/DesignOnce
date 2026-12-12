@@ -122,18 +122,82 @@ mod tests {
     use crate::geometry::Plane;
     use crate::geometry::Surface;
 
-    /// A face on `surface` with no loops, so that its domain cannot be made.
     fn unbounded(surface: Surface) -> Face {
-        unbounded_within(surface, crate::geometry::BASE_TOLERANCE)
-    }
-
-    /// As [`unbounded`], with the face's tolerance.
-    fn unbounded_within(surface: Surface, tolerance: f64) -> Face {
         Face::new(
             crate::geometry::Handle::new(crate::geometry::SurfaceKey::default(), Arc::new(surface)),
             golf_spaces::Rigid::IDENTITY,
             true,
             Vec::new(),
+            crate::geometry::BASE_TOLERANCE,
+        )
+    }
+
+    fn bounded(surface: Surface, high: golf_spaces::Point2, tolerance: f64) -> Face {
+        use golf_spaces::Point2;
+
+        use crate::geometry::Coedge;
+        use crate::geometry::Curve;
+        use crate::geometry::Edge;
+        use crate::geometry::Handle;
+        use crate::geometry::Line;
+        use crate::geometry::Pcurve;
+        use crate::geometry::StoredCurve;
+        use crate::geometry::Umm;
+        use crate::geometry::Vertex;
+
+        let surface = Handle::new(crate::geometry::SurfaceKey::default(), Arc::new(surface));
+        let corners = [
+            Point2::ZERO,
+            Point2::new(high.x, 0.),
+            high,
+            Point2::new(0., high.y),
+        ];
+        let vertices = core::array::from_fn::<_, 4, _>(|i| {
+            Handle::new(
+                VertexKey::from_parts(i as u32 + 1, 1).expect("a nonzero key"),
+                Arc::new(Vertex {
+                    point_local: surface.point(UVmm(corners[i])),
+                    tolerance,
+                    maximum: false,
+                }),
+            )
+        });
+        let boundary = (0..4)
+            .map(|i| {
+                let j = (i + 1) % 4;
+                let (line, placement) =
+                    Line::between(&corners[i], &corners[j]).expect("distinct corners");
+                let length = line.length();
+                let pcurve = Arc::new(Pcurve::new(
+                    Curve::Line(line),
+                    golf_spaces::Rigid::new(placement).expect("a rigid line"),
+                ));
+                let curve = Handle::new(
+                    crate::geometry::CurveKey::from_parts(i as u32 + 1, 1).expect("a nonzero key"),
+                    Arc::new(
+                        StoredCurve::on_surface_at_depth(surface.clone(), pcurve, 1)
+                            .expect("a surface edge"),
+                    ),
+                );
+                let edge = Handle::new(
+                    crate::geometry::EdgeKey::from_parts(i as u32 + 1, 1).expect("a nonzero key"),
+                    Arc::new(Edge::new(
+                        curve,
+                        golf_spaces::Rigid::IDENTITY,
+                        (Umm(0.), Umm(length)),
+                        [vertices[i].clone(), vertices[j].clone()],
+                        tolerance,
+                        false,
+                    )),
+                );
+                Coedge::new(edge, false)
+            })
+            .collect();
+        Face::new(
+            surface,
+            golf_spaces::Rigid::IDENTITY,
+            true,
+            vec![boundary],
             tolerance,
         )
     }
@@ -170,7 +234,7 @@ mod tests {
         let ordinary = surface
             .project(&query, None)
             .expect("the ordinary projection");
-        let face = unbounded_within(surface.clone(), TOLERANCE);
+        let face = bounded(surface.clone(), golf_spaces::Point2::new(1., 6.), TOLERANCE);
         let faces = face.uncached();
         assert_eq!(faces.surface_uv_local(query), Ok((ordinary, true)));
         assert_eq!(
@@ -182,16 +246,25 @@ mod tests {
     }
 
     #[test]
-    fn a_face_without_a_domain_holds_every_point_of_its_surface() {
+    fn a_face_without_a_domain_returns_its_error_for_point_queries() {
         let face = unbounded(Surface::Plane(Plane));
         let point = Point3::new(2., 3., 4.);
+        let query = face.uncached();
         assert_eq!(
-            face.uncached().surface_uv_local(point),
-            Ok((UVmm::new(2., 3.), true))
+            query.surface_uv_local(point),
+            Err(FaceError::Domain(DomainError::NoOuterLoop))
         );
         assert_eq!(
-            face.uncached().nearest_local(point).map(|(_, point)| point),
-            Ok(Point3::new(2., 3., 0.))
+            query.nearest_local(point),
+            Err(FaceError::Domain(DomainError::NoOuterLoop))
+        );
+        assert_eq!(
+            query.foot_local(point),
+            Err(FaceError::Domain(DomainError::NoOuterLoop))
+        );
+        assert_eq!(
+            query.strictly_holds_local(point),
+            Err(FaceError::Domain(DomainError::NoOuterLoop))
         );
     }
 
@@ -210,7 +283,11 @@ mod tests {
             None,
         )
         .expect("bilinear sheet");
-        let face = unbounded(Surface::Nurbs(crate::geometry::NurbsSurface::new(patch)));
+        let face = bounded(
+            Surface::Nurbs(crate::geometry::NurbsSurface::new(patch)),
+            golf_spaces::Point2::ONE,
+            crate::geometry::BASE_TOLERANCE,
+        );
         let foot = Point3::new(0.25, 0.5, 0.);
         for height in [1e-9, 10.] {
             let query = foot + Vector3::Z * height;

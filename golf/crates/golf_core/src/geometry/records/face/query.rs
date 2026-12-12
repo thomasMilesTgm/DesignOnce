@@ -871,11 +871,45 @@ impl<'a> FaceQuery<'a> {
         uv: crate::geometry::UVmm,
     ) -> Result<(crate::geometry::UVmm, crate::geometry::Location), crate::geometry::FaceError>
     {
-        let Some(domain) = self.parametric_domain()? else {
-            return Ok((uv, crate::geometry::Location::Inside));
-        };
-        let uv = domain.in_period_window(self.record.surface_local().geometry.periods(), uv);
-        Ok((uv, domain.locate(uv, self.record.tolerance())))
+        use crate::geometry::Location;
+
+        let surface = self.record.surface_local();
+        let tolerance = self.record.tolerance();
+        match (self.domain()?.as_ref(), surface.geometry.as_ref()) {
+            (FaceDomain::Parametric(domain), geometry) => {
+                let uv = domain.domain.in_period_window(geometry.periods(), uv);
+                Ok((uv, domain.domain.locate(uv, tolerance)))
+            }
+            (FaceDomain::Facets(domain), crate::geometry::Surface::Mesh(patch)) => {
+                let point = patch.point(uv);
+                if !point.is_finite()
+                    || !patch
+                        .facets()
+                        .closest(&point)
+                        .is_some_and(|near| (near.point - point).length() <= tolerance)
+                {
+                    return Ok((uv, Location::Outside));
+                }
+                let on_boundary = domain.loops.iter().any(|boundary| {
+                    boundary
+                        .iter()
+                        .zip(boundary.iter().cycle().skip(1))
+                        .any(|(&a, &b)| {
+                            let ends = [a, b].map(|i| patch.facets().points()[i as usize]);
+                            golf_spaces::segment_distance(&ends, point) <= tolerance
+                        })
+                });
+                Ok((
+                    uv,
+                    if on_boundary {
+                        Location::On
+                    } else {
+                        Location::Inside
+                    },
+                ))
+            }
+            (FaceDomain::Facets(_), _) => Err(DomainError::FacetsOffMesh.into()),
+        }
     }
 
     fn project(
@@ -967,8 +1001,7 @@ impl<'a> FaceQuery<'a> {
     }
 
     /// Whether the surface parameters `uv` are inside the face or on its boundary, within the
-    /// face's tolerance. A face with no domain of parameters, such as a mesh face, holds every
-    /// point.
+    /// face's tolerance. Mesh parameters must evaluate to a point on the mesh.
     ///
     /// # Errors
     ///
@@ -1189,6 +1222,64 @@ mod tests {
     }
 
     #[test]
+    fn a_plane_without_a_valid_domain_does_not_accept_parameters() {
+        let (plane, placement) =
+            crate::geometry::Plane::through(Point3::ZERO, Point3::X, Point3::Y)
+                .expect("three noncollinear points");
+        let face = Face::new(
+            crate::geometry::Handle::new(
+                crate::geometry::SurfaceKey::from_parts(1, 1).expect("a nonzero key"),
+                Arc::new(crate::geometry::Surface::Plane(plane)),
+            ),
+            golf_spaces::Rigid::new(placement).expect("a rigid plane frame"),
+            true,
+            Vec::new(),
+            crate::geometry::BASE_TOLERANCE,
+        );
+        assert!(matches!(
+            face.uncached().holds(crate::geometry::UVmm::new(0., 0.)),
+            Err(crate::geometry::FaceError::Domain(DomainError::NoOuterLoop))
+        ));
+    }
+
+    #[test]
+    fn mesh_membership_checks_triangles_and_only_the_face_boundary() {
+        use crate::geometry::UVmm;
+
+        for offset in [Point3::ZERO, Point3::splat(1e6)] {
+            let corners = [Point3::ZERO, Point3::X, Point3::new(1., 1., 0.), Point3::Y]
+                .map(|point| point + offset);
+            let facets = golf_facets::FacetBody::new(corners.to_vec(), vec![[0, 1, 2], [0, 2, 3]])
+                .expect("a square mesh");
+            let part = crate::part::from_facets(&facets, 0.).expect("a square sheet");
+            let (key, _) = part.faces().next().expect("a square face");
+            let face = part.face(key).expect("the face exists");
+            let tolerance = face.tolerance();
+            for (uv, expected) in [
+                (UVmm::new(0.75, 0.25), crate::geometry::Location::Inside),
+                (UVmm::new(0.5, 0.5), crate::geometry::Location::Inside),
+                (UVmm::new(0.5, 0.), crate::geometry::Location::On),
+                (
+                    UVmm::new(0.5, -tolerance / 2.),
+                    crate::geometry::Location::On,
+                ),
+                (
+                    UVmm::new(0.5, -2. * tolerance),
+                    crate::geometry::Location::Outside,
+                ),
+                (UVmm::new(10., 10.), crate::geometry::Location::Outside),
+                (UVmm::new(f64::NAN, 0.), crate::geometry::Location::Outside),
+            ] {
+                assert_eq!(face.located(uv).expect("a valid mesh domain").1, expected);
+                assert_eq!(
+                    face.holds(uv).expect("mesh membership"),
+                    expected != crate::geometry::Location::Outside
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_standalone_query_keeps_a_failed_domain_for_its_next_call() {
         let facets = golf_facets::FacetBody::new(
             vec![
@@ -1282,6 +1373,10 @@ mod tests {
             }))
             .expect("an empty cell");
         assert!(matches!(held.domain(), Err(DomainError::NoOuterLoop)));
+        assert!(matches!(
+            held.holds(crate::geometry::UVmm::new(0., 0.)),
+            Err(crate::geometry::FaceError::Domain(DomainError::NoOuterLoop))
+        ));
     }
 
     #[test]

@@ -120,3 +120,6 @@ fn solve(mut m: [[f64; 4]; 4], mut rhs: [f64; 4]) -> Option<[f64; 4]> {
     }
     Some(x)
 }
+
+#[cfg(test)]
+mod tests;
