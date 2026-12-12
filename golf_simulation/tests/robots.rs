@@ -265,3 +265,75 @@ fn successful_and_failed_queries_allocate_nothing() -> TestResult {
     eprintln!("1000 successful cycles and 1000 failure cycles: zero allocations");
     Ok(())
 }
+
+#[test]
+fn guide_robot_example() -> TestResult {
+    use golf::modelling_api::Location;
+    use golf::modelling_api::Part;
+    use golf_simulation::physics::robot::BaseSpeed;
+    use golf_simulation::physics::robot::Robot;
+    use golf_simulation::physics::robot::RobotJoint;
+    use golf_simulation::physics::robot::RobotJointKind;
+
+    let mut robot = Robot::new("base", vec![Part::cuboid(20., 20., 10., None)?])?;
+    robot.add_link(
+        0,
+        "arm",
+        vec![Part::cuboid(100., 10., 10., None)?],
+        RobotJoint {
+            name: "shoulder".into(),
+            origin: Location::translation(0., 0., 10.)?,
+            kind: RobotJointKind::Revolute,
+            axis: [0., 0., 1.],
+            limits: [-180., 180.],
+            speed_limit: 60.,
+        },
+    )?;
+    let speeds = robot.speed_bounds(BaseSpeed::default())?;
+    let mut now = robot.state(&[0.], Location::IDENTITY)?;
+    let earlier = robot.state(&[0.], Location::IDENTITY)?;
+    now.update(&[1.], Location::IDENTITY)?;
+    let mut displacement = vec![0.; robot.links().len()];
+    now.displacement_bounds(&earlier, &mut displacement)?;
+    let age_seconds = 0.02;
+    // Application-selected extra growth, in mm, also covers numerical uncertainty.
+    let geometric_margin_mm = 0.001;
+    let contained = displacement
+        .iter()
+        .zip(&speeds)
+        .all(|(moved, speed)| *moved <= speed * age_seconds + geometric_margin_mm);
+    assert!(contained);
+    let neighbour = robot.state(&[45.], Location::translation(1000., 0., 0.)?)?;
+    let own_growth = vec![0.; robot.links().len()];
+    let neighbour_growth = speeds
+        .iter()
+        .map(|s| s * age_seconds + geometric_margin_mm)
+        .collect::<Vec<_>>();
+    let clearance = now.clearance(&own_growth, &neighbour, &neighbour_growth)?;
+    assert!(clearance.is_some_and(|bound| bound.distance_mm > 0.));
+    Ok::<(), Box<dyn std::error::Error>>(())
+}
+
+#[test]
+fn guide_robot_example_matches_documented_source() {
+    let guide = include_str!("../GUIDE.md")
+        .split("## Kinematic robots")
+        .nth(1)
+        .expect("robot section")
+        .split("```rust\n")
+        .nth(1)
+        .expect("Rust example")
+        .split("\n```")
+        .next()
+        .expect("example body")
+        .replace("# Ok", "Ok");
+    let test = include_str!("robots.rs")
+        .split("fn guide_robot_example() -> TestResult {\n")
+        .nth(1)
+        .expect("example test")
+        .split("\n}\n")
+        .next()
+        .expect("test body");
+    let normalize = |text: &str| text.split_whitespace().collect::<String>();
+    assert_eq!(normalize(&guide), normalize(test));
+}

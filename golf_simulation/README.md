@@ -37,3 +37,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 [GUIDE.md](GUIDE.md) covers assembly procedures, joints and motion, playback in Cinema JS, the
 Python API and system recordings.
+
+## Robots without dynamics
+
+`golf_simulation::physics::robot` builds trees of golf parts with fixed, revolute, and prismatic
+joints, or imports URDF collision geometry. `RobotState` reuses storage for forward kinematics,
+conservative clearance with per-link growth, and containment certificates between two poses.
+`Robot::speed_bounds` bounds every link's point speed over all joint positions. State updates and
+queries, including failures, do not allocate; model construction and URDF import are setup
+operations.
+
+See [the robot guide](GUIDE.md#kinematic-robots) for units, input ordering, guarantees, and external
+model benchmarks. Bounding volumes are private implementation details.

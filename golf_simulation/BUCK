@@ -12,6 +12,7 @@ rust_library(
     # golf_simulation's crates have their own version, not golf's.
     cargo_version = "0.1.0",
     tests = ["physics", "recording", "robots"],
+    test_data_per_test = {"robots": ["GUIDE.md"]},
     examples = ["robot_arm"],
     bin_deps = ["oss//golf:golf", "third_party//rust:serde_json"],
     unittest = False,  # bargo: no unit tests

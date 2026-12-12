@@ -37,3 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The [golf_simulation README](../../README.md) describes assembly procedures, joints and recordings,
 and its [CONTRACT.md](../../CONTRACT.md) lists what this crate promises.
+
+## Kinematic robots
+
+`robot::Robot` assembles golf parts in a joint tree or imports URDF collision geometry. It provides
+reusable kinematic states, point speed bounds, conservative clearance with per-link growth, and
+displacement bounds for containment checks. These operations use no dynamics world. State updates
+and queries allocate no memory after setup, including failures. The public API uses mm, degrees, and
+seconds.

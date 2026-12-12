@@ -242,3 +242,191 @@ python3 examples/system/arm_slider.py arm_slider.json
 
 writes the file of a turntable arm with a slider on it;
 `cinema_js/tests/fixtures/system_recording_v1.json` preserves its version 1 output.
+
+## Kinematic robots
+
+Use `golf_simulation::physics::robot` when joint positions are already known and no forces or
+integration are needed. This module lives in the physics crate because that crate already owns
+mechanical parts and placements; it does not create a Rapier dynamics world.
+
+```rust
+use golf::modelling_api::Location;
+use golf::modelling_api::Part;
+use golf_simulation::physics::robot::BaseSpeed;
+use golf_simulation::physics::robot::Robot;
+use golf_simulation::physics::robot::RobotJoint;
+use golf_simulation::physics::robot::RobotJointKind;
+
+let mut robot = Robot::new("base", vec![Part::cuboid(20., 20., 10., None)?])?;
+robot.add_link(
+    0,
+    "arm",
+    vec![Part::cuboid(100., 10., 10., None)?],
+    RobotJoint {
+        name: "shoulder".into(),
+        origin: Location::translation(0., 0., 10.)?,
+        kind: RobotJointKind::Revolute,
+        axis: [0., 0., 1.],
+        limits: [-180., 180.],
+        speed_limit: 60.,
+    },
+)?;
+let speeds = robot.speed_bounds(BaseSpeed::default())?;
+let mut now = robot.state(&[0.], Location::IDENTITY)?;
+let earlier = robot.state(&[0.], Location::IDENTITY)?;
+now.update(&[1.], Location::IDENTITY)?;
+let mut displacement = vec![0.; robot.links().len()];
+now.displacement_bounds(&earlier, &mut displacement)?;
+let age_seconds = 0.02;
+// Application-selected extra growth, in mm, also covers numerical uncertainty.
+let geometric_margin_mm = 0.001;
+let contained = displacement
+    .iter()
+    .zip(&speeds)
+    .all(|(moved, speed)| *moved <= speed * age_seconds + geometric_margin_mm);
+assert!(contained);
+let neighbour = robot.state(&[45.], Location::translation(1000., 0., 0.)?)?;
+let own_growth = vec![0.; robot.links().len()];
+let neighbour_growth = speeds
+    .iter()
+    .map(|s| s * age_seconds + geometric_margin_mm)
+    .collect::<Vec<_>>();
+let clearance = now.clearance(&own_growth, &neighbour, &neighbour_growth)?;
+assert!(clearance.is_some_and(|bound| bound.distance_mm > 0.));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The example supplies 0.001 mm of extra geometric growth to cover numerical uncertainty, including
+for the stationary base. Without enough growth, a containment certificate can be inconclusive even
+for unchanged geometry. The caller chooses this margin; it is not a universal rounding bound.
+
+Links are added after their parents. `links()` gives the order of output placements, growth, speeds,
+and displacement bounds. `RobotLink::position_index()` gives each independent joint's input index;
+fixed and mimic joints consume none. A link can contain multiple CAD parts fixed in its frame; its
+growth and motion bounds apply to their union. An empty link is a frame without geometry. Joint axes
+are in the joint frame. Placement composes parent, origin, then joint motion. Lengths use mm, angles
+degrees, and rates mm/s or degrees/s. Base angular speed bounds rotation about any axis through its
+origin. A failed update invalidates that state until a successful update.
+
+`Robot::load_urdf(path)` resolves relative mesh filenames against the URDF directory.
+`Robot::from_urdf(xml, read_mesh)` accepts a resolver returning STL bytes, including for package
+URIs. Every collision element is imported. Visual elements are used only when a link has no
+collision elements. Duplicate geometry or origin elements within either container, and duplicate
+mimic, parent, child, origin, axis or limit elements within a joint, return named errors.
+Boxes, cylinders and spheres become golf solids at their specified origins; unsupported or malformed
+geometry returns an error naming the link. STL files use URDF metres, converted to mm with their positive three-axis scale and origin. Golf's STL reader and
+triangle-surface constructor preserve the mesh geometry as golf sheets, without requiring watertight
+or manifold solids. They do not replace it with a convex hull part. The supplied meshes remain
+available through `RobotLink::parts()`.
+
+URDF revolute, continuous, prismatic, and fixed joints are supported. Continuous joints accept any
+finite angle; rotation reduces degrees modulo 360 before conversion to radians. Unwrapped positions
+remain available for limits and mimic evaluation. Mimic joints follow
+`multiplier * target_position + offset`, as defined by
+[URDF](https://mirrors.nju.edu.cn/ros-wiki/urdf%282f%29XML%282f%29joint.html), and consume no input.
+The multiplier defaults to one and the offset to zero. Targets may appear later or themselves mimic
+another joint. Import rejects missing targets, cycles, fixed-joint relationships and non-finite
+parameters, naming the dependent joint. Converted multipliers account for the units of both joints;
+offsets use the dependent joint's units. Raw and converted multiplier magnitudes must not exceed
+1,000,000, a design limit restricting amplification of input rounding. Larger multipliers return a
+named import error. Conversion and evaluation uncertainty propagates through every mimic, including
+chains with individually permitted multipliers. Spatial certificates include that uncertainty; limit
+validation rejects a pose whose uncertainty interval crosses a limit.
+
+Updates reject positions outside either joint's limits. They do not clamp the dependent joint,
+because that would break the affine relationship. This API validates a supplied pose; it does not
+implement a joint-limit controller. The mimic's speed bound is the absolute multiplier times the
+target's bound, recursively through a chain. Its own smaller velocity limit does not reduce that
+bound: the relationship permits the target to drive it faster. Callers that need to enforce both
+velocity limits must restrict the independent target's actual motion. Speed products round upward;
+a positive product that underflows becomes the smallest positive float. This preserves conservative
+bounds through angular conversion and mimic chains, although the bounds can become loose.
+
+Floating and planar joints and non-STL meshes are rejected. Import errors name the relevant link or
+joint. Query errors are `RobotQueryError` values with a robot index (receiver zero, other one), an
+optional link index and a static reason. The link index also identifies its connecting joint.
+Resolve names through `robot.links()[index]` outside the real-time loop. Updates, placement access,
+clearance and displacement queries allocate nothing on success or failure; state construction
+allocates reusable storage. No dependency on ROS or QNX is introduced.
+
+The speed proof sums velocity magnitudes. A revolute joint contributes its rate times an upper bound
+on distance to its axis. A prismatic joint contributes its speed directly, and its largest allowed
+absolute travel enlarges the reach used for ancestors. Distances along the ancestor chain use the
+triangle inequality. Base translation and rotation add their contributions. The nearest joint uses
+the part geometry's radial extent, so a long shaft does not acquire the speed of its length when
+rotating about itself.
+
+Clearance is a lower bound on separation after both robots' geometry grows by the supplied mm
+distances. A positive result certifies at least that separation. Zero or negative is inconclusive;
+it does not prove penetration. The result names the link pair determining the conservative bound,
+which may differ from the nearest actual CAD surfaces. It returns `None` for a robot without
+geometry. There is no exact-distance refinement in this API.
+
+Containment bounds the displacement of the same material points between two poses. The norm of an
+affine map is convex, so the maximum on a convex hull occurs at a vertex. For triangle meshes, this
+gives the exact maximum up to outward rounding. Curved parts use certified enclosing vertices, so
+their result can be looser. If every link's bound is at most its allowed growth, its present
+geometry is inside its earlier geometry grown by that amount. Exceeding the bound does not prove
+escape: this is a sufficient condition. Neither query certifies motion between the two poses.
+
+Setup retains hull vertices for motion bounds and private fitted capsules for clearance. Curved
+faces require golf's certified face enclosures; unsupported surfaces return a named error rather
+than using tessellation as proof. Floating-point allowances scale with operand coordinates and chain
+length. Queries reject non-finite inputs or overflowing results.
+
+### Tests and measurements
+
+Repository tests use golf primitives and a small inline STL. They cover a branching mechanism,
+slider limits, mimic chains, a rotating shaft, base motion, growth changing the reported nearest
+pair, solid containment, and displacement certificates. A seeded test covers 2,000 configurations
+and joint/base rates. Regressions cover amplified mimic cancellation, limit certification, adjacent
+large angles, unused mesh vertices, and the executable guide example. A counting allocator checks
+1,000 successful query cycles and 1,000 cycles of failures, including overflow, invalid limits,
+invalid states and invalid array sizes. Random posed boxes compare clearance against
+`golf::clearance` through `Part::distance_to`, including coordinates at 1e6 and 2^30 mm. The
+observed maximum slack over 96 poses was 4.825 mm. This is a measurement for those fixtures, not a
+universal error bound. Another 54 comparisons cover sheets, spheres and cylinders, including nearly
+parallel placements, scales from 0.001 to 1000, and the same large translations. Their maximum slack
+divided by scale was 12.100 mm. Parallel reference queries also match closed-form gaps within
+coordinate rounding.
+
+External model tests and the timing driver read `GOLF_ROBOT_MODELS`; when unset they print a skip
+message. Set it to fore's `models` directory containing `rebot_arm` and `rpo`. Models are not copied
+into this repository.
+
+```sh
+GOLF_ROBOT_MODELS=/path/to/fore/models cargo test -p golf_simulation --test robots -- --nocapture
+cargo build --release -p golf_simulation_physics --example robot_queries
+cp target/release/examples/robot_queries target/robot_queries
+for model in arm humanoid; do
+  GOLF_ROBOT_MODELS=/path/to/fore/models hyperfine -N -w 1 -r 5 \
+    "target/robot_queries $model setup 0" \
+    "target/robot_queries $model kinematics 200000" \
+    "target/robot_queries $model clearance 20000" \
+    "target/robot_queries $model containment 20000"
+done
+```
+
+The driver's modes are `setup`, `kinematics`, `clearance`, and `containment`; its first argument is
+`arm` or `humanoid`. Clearance includes an own-state update, then comparisons with eight neighbours
+1.5 m away. It cycles through 64 joint postures and applies 10 mm growth to both sides. Containment
+compares two distinct poses. Subtract the setup mean from the timed mean and divide by the iteration
+count. Setup includes file import and geometry preparation and is excluded from the reported query
+cost. This measures host computation, with no IPC, network, scheduler, or QNX claim.
+
+On 2026-12-13, an AMD Ryzen 9 7950X running Linux x86_64 measured these costs with a Cargo release
+build. Each measurement used one warmup and five runs. Values subtract setup and show mean ± propagated run
+standard deviation, not a confidence interval.
+
+| Operation                                     | ReBot arm (10 links) | RPO humanoid (24 links) |
+| --------------------------------------------- | -------------------: | ----------------------: |
+| Kinematic update                              |     1.014 ± 0.059 µs |        2.766 ± 0.120 µs |
+| Update and clearance against eight neighbours |      46.42 ± 0.65 µs |        264.70 ± 1.40 µs |
+| Containment displacement bounds               |      52.23 ± 0.50 µs |        120.64 ± 0.37 µs |
+
+The runs used 200,000 updates, 20,000 clearance iterations, and 20,000 containment queries for each
+robot. Setup took 154.69 ± 9.55 ms for the arm and 145.37 ± 4.40 ms for the humanoid. All five
+runs are retained. RPO measurements use its collision primitives and meshes. ReBot's mimic finger
+follows its target; its ten links consume seven independent position inputs. These host results
+cannot establish performance against fore's QNX measurements of 30 µs and 175 µs. The implementation
+has no QNX runtime dependency, but was not built or timed on QNX.

@@ -38,31 +38,45 @@ slider blocked by a stop, explicit contact permissions, and invalid inputs.
 
 ## Kinematic robots
 
-- `physics::robot::Robot` assembles parts in a tree by adding each child after its parent.
-  Link and joint names are unique. Fixed joints consume no position input.
-- URDF import uses golf's STL reader, selecting collision meshes of a link when present,
-  otherwise its visual meshes. Primitive collision proxies do not replace visual mesh geometry.
-  Mesh coordinates and origins use URDF metres, converted to mm;
-  joint angles and angular rates convert from radians to degrees. A custom resolver handles URIs.
+- `physics::robot::Robot` assembles parts in a tree by adding each child after its parent. Link and
+  joint names are unique. Fixed and mimic joints consume no position input.
+- URDF import includes every collision element of a link; visual elements are used only when there
+  are no collision elements. Boxes, cylinders and spheres become golf primitives at their origins;
+  meshes use golf's STL reader. Unsupported or malformed elements return named errors. Mesh
+  coordinates and origins use URDF metres, converted to mm; joint angles and angular rates convert
+  from radians to degrees. A custom resolver handles URIs.
 - Robot geometry must have certified face enclosures. Unsupported geometry returns a named error;
   display tessellation is not used as a certificate. Empty links represent frames without geometry.
-- `RobotState::update` composes parent, joint origin, then joint motion. Its successful path does
-  not allocate. Invalid positions or overflow invalidate the state until a successful update.
-  The immutable model outlives every state and cannot change underneath it.
+- Mimic positions equal multiplier times target position plus offset, including chains and targets
+  later in the link order. Missing targets, cycles and non-finite parameters return named errors.
+  Positions outside either joint's limits return errors; continuous joints accept any finite angle.
+  Mimic speed bounds propagate the absolute multiplier times the target's speed, without reducing
+  that bound to the mimic's declared velocity limit.
+- `RobotState::update` composes parent, joint origin, then joint motion. Updates and queries do not
+  allocate, including failures. Query errors carry robot/link indices and static reasons. Callers
+  resolve link or joint names outside the real-time loop. Invalid positions or overflow invalidate
+  the state until a successful update. The immutable model outlives every state and cannot change
+  underneath it.
 - `Robot::speed_bounds` bounds every point of each link in mm/s across all allowed poses, including
   prismatic travel. Each revolute contribution is angular rate times a bound on distance to its
-  axis. Ancestor distances use the triangle inequality along the chain; base rotation adds the
-  full reach from the base. Translation and joint contributions add by the velocity triangle
-  inequality. The link's own joint uses its geometry's radial extent, not capsule extent.
-- Clearance returns a lower bound on Euclidean separation between the unions of link geometry,
-  each grown by its supplied nonnegative distance in mm. Internal fitted capsules contain every
-  enclosed point: distance to a segment is convex, so enclosing vertices suffice. Their distance
-  minus radii and growth is a lower bound; a nonpositive result is inconclusive, not penetration.
-  The returned indices identify the pair determining the bound, not necessarily the nearest CAD
-  surfaces. Tests compare random placed parts against `golf::clearance` via `Part::distance_to`.
+  axis. Ancestor distances use the triangle inequality along the chain; base rotation adds the full
+  reach from the base. Translation and joint contributions add by the velocity triangle inequality.
+  The link's own joint uses its geometry's radial extent, not capsule extent.
+- Clearance returns a lower bound on Euclidean separation between the unions of link geometry, each
+  grown by its supplied nonnegative distance in mm. Internal fitted capsules contain every enclosed
+  point: distance to a segment is convex, so enclosing vertices suffice. Their distance minus radii
+  and growth is a lower bound; a nonpositive result is inconclusive, not penetration. The returned
+  indices identify the pair determining the bound, not necessarily the nearest CAD surfaces. Tests
+  compare random placed parts against `golf::clearance` via `Part::distance_to`.
 - `RobotState::displacement_bounds` returns upper bounds on every point's rigid displacement between
   two states of the same model. The norm of an affine displacement is convex, so its maximum on a
-  polytope occurs at a vertex. STL hull vertices therefore give the exact maximum apart from
-  outward rounding; curved geometry uses enclosing vertices and can be looser. A bound at most d
-  certifies containment in the earlier geometry grown by d. Failure of that sufficient condition
-  does not prove escape. No sampling or claim about the intervening motion is involved.
+  polytope occurs at a vertex. STL hull vertices therefore give the exact maximum apart from outward
+  rounding; curved geometry uses enclosing vertices and can be looser. A bound at most d certifies
+  containment in the earlier geometry grown by d. Failure of that sufficient condition does not
+  prove escape. No sampling or claim about the intervening motion is involved.
+
+Robot mimic import rejects raw or converted multiplier magnitudes above 1,000,000. Accepted mimic
+relationships carry conversion and evaluation uncertainty into limits, clearance and displacement; a
+pose is rejected if its uncertainty interval cannot certify its limits. Revolute placement reduces
+degrees modulo 360 before radians conversion and preserves unwrapped positions for mimics and
+limits. Mesh motion geometry includes only vertices referenced by triangles.
