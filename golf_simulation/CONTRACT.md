@@ -48,3 +48,8 @@ slider blocked by a stop, explicit contact permissions, and invalid inputs.
 - `RobotState::update` composes parent, joint origin, then joint motion. Its successful path does
   not allocate. Invalid positions or overflow invalidate the state until a successful update.
   The immutable model outlives every state and cannot change underneath it.
+- `Robot::speed_bounds` bounds every point of each link in mm/s across all allowed poses, including
+  prismatic travel. Each revolute contribution is angular rate times a bound on distance to its
+  axis. Ancestor distances use the triangle inequality along the chain; base rotation adds the
+  full reach from the base. Translation and joint contributions add by the velocity triangle
+  inequality. The link's own joint uses its geometry's radial extent, not capsule extent.

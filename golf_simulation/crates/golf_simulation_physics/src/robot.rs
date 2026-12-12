@@ -167,13 +167,22 @@ impl RobotLink {
                     .part()
                     .face(key)
                     .map_err(|_| RobotError::invalid(name, "invalid face"))?;
-                let bounds = face
-                    .enclosing_bounds_local()
-                    .ok_or_else(|| RobotError::invalid(name, "face has no certified enclosure"))?;
                 let placement = face
                     .body_placement()
                     .map_err(|_| RobotError::invalid(name, "invalid body placement"))?
                     .rigid();
+                let surface = face.surface_local();
+                if let golf::geometry::Surface::Mesh(mesh) = surface.geometry.as_ref() {
+                    vertices.extend(
+                        mesh.facets().points().iter().map(|p| {
+                            placement.transform_point(surface.isometry.transform_point(*p))
+                        }),
+                    );
+                    continue;
+                }
+                let bounds = face
+                    .enclosing_bounds_local()
+                    .ok_or_else(|| RobotError::invalid(name, "face has no certified enclosure"))?;
                 vertices.extend((0..8).map(|i| {
                     placement.transform_point(Vector3::from_array(std::array::from_fn(|axis| {
                         if i & (1 << axis) == 0 {
@@ -187,6 +196,20 @@ impl RobotLink {
         }
         if vertices.iter().any(|p| !p.is_finite()) {
             return Err(RobotError::invalid(name, "non-finite enclosure"));
+        }
+        if !vertices.is_empty() {
+            match golf::facets::convex_hull(&vertices) {
+                Ok(hull) => vertices = hull.points().to_vec(),
+                Err(golf::facets::FacetError::Flat) => {
+                    vertices.sort_by(|a, b| {
+                        a.x.total_cmp(&b.x)
+                            .then(a.y.total_cmp(&b.y))
+                            .then(a.z.total_cmp(&b.z))
+                    });
+                    vertices.dedup();
+                }
+                Err(_) => return Err(RobotError::invalid(name, "invalid geometry enclosure")),
+            }
         }
         Ok(Self {
             name: name.into(),
@@ -392,12 +415,19 @@ impl RobotState<'_> {
         use golf::spaces::Rotation3;
         self.valid = false;
         if positions.len() != self.robot.joint_count {
-            return Err(RobotQueryError { robot: 0, link: None,
-                reason: "expected one position per independent joint" });
+            return Err(RobotQueryError {
+                robot: 0,
+                link: None,
+                reason: "expected one position per independent joint",
+            });
         }
-        self.robot.links.iter().zip(&mut self.joint_positions).for_each(|(link, value)| {
-            *value = link.position_index.map_or(0., |i| positions[i]);
-        });
+        self.robot
+            .links
+            .iter()
+            .zip(&mut self.joint_positions)
+            .for_each(|(link, value)| {
+                *value = link.position_index.map_or(0., |i| positions[i]);
+            });
         self.joint_rounding.fill(0.);
         for &index in &self.robot.mimic_order {
             if let Some(mimic) = self.robot.links[index].mimic {
@@ -453,26 +483,35 @@ impl RobotState<'_> {
                         || position < joint.limits[0]
                         || position > joint.limits[1]
                     {
-                        return Err(RobotQueryError { robot: 0, link: Some(index),
-                            reason: "position is not finite or outside limits" });
+                        return Err(RobotQueryError {
+                            robot: 0,
+                            link: Some(index),
+                            reason: "position is not finite or outside limits",
+                        });
                     }
                     let axis = Vector3::from_array(joint.axis);
                     let motion = match joint.kind {
                         RobotJointKind::Fixed => Isometry3::IDENTITY,
-                        RobotJointKind::Revolute => Isometry3::from_rotation(
-                            Rotation3::from_axis_angle(
+                        RobotJointKind::Revolute => {
+                            Isometry3::from_rotation(Rotation3::from_axis_angle(
                                 axis,
                                 (position % DEGREES_PER_TURN).to_radians(),
-                            ),
-                        ),
+                            ))
+                        }
                         RobotJointKind::Prismatic => Isometry3::from_translation(axis * position),
                     };
                     let compose = || {
-                        let frame = self.placements[parent].pose().compose(joint.origin.pose())?;
+                        let frame = self.placements[parent]
+                            .pose()
+                            .compose(joint.origin.pose())?;
                         frame.compose(golf::spaces::Rigid::new(motion)?)
                     };
-                    Location::from(compose().map_err(|_: golf::spaces::PlacementError| RobotQueryError {
-                        robot: 0, link: Some(index), reason: "invalid or overflowing placement",
+                    Location::from(compose().map_err(|_: golf::spaces::PlacementError| {
+                        RobotQueryError {
+                            robot: 0,
+                            link: Some(index),
+                            reason: "invalid or overflowing placement",
+                        }
                     })?)
                 }
                 _ => base,
@@ -489,7 +528,11 @@ impl RobotState<'_> {
     /// [`RobotQueryError`] after an unsuccessful update.
     pub fn placements(&self) -> Result<&[Location], RobotQueryError> {
         if !self.valid {
-            return Err(RobotQueryError { robot: 0, link: None, reason: "the last update failed" });
+            return Err(RobotQueryError {
+                robot: 0,
+                link: None,
+                reason: "the last update failed",
+            });
         }
         Ok(&self.placements)
     }
@@ -563,5 +606,226 @@ mod kinematics_tests {
         state
             .update(&[-90., 0.], base)
             .expect("recovers after failure");
+    }
+}
+
+/// Magnitude limits for translation and rotation of the base, about its origin.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BaseSpeed {
+    /// Nonnegative translation speed in millimetres per second.
+    pub translation_mm_s: f64,
+    /// Nonnegative angular speed in degrees per second, about any axis.
+    pub rotation_degrees_s: f64,
+}
+
+impl Robot {
+    /// Upper bounds in mm/s for every link's points, over all positions within joint limits.
+    /// The bounds assume the base and joint rates stay within their supplied magnitude limits.
+    ///
+    /// # Errors
+    /// [`RobotError::Invalid`] for negative or non-finite base rates, or arithmetic overflow.
+    pub fn speed_bounds(&self, base: BaseSpeed) -> Result<Vec<f64>, RobotError> {
+        use golf::spaces::rounding;
+        if [base.translation_mm_s, base.rotation_degrees_s]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err(RobotError::invalid(
+                "base speed",
+                "rates must be nonnegative and finite",
+            ));
+        }
+        let mut rates = self
+            .links
+            .iter()
+            .map(|l| l.joint.as_ref().map_or(0., |j| j.speed_limit))
+            .collect::<Vec<_>>();
+        for &index in &self.mimic_order {
+            if let Some(mimic) = self.links[index].mimic {
+                let multiplier = mimic.multiplier.abs() + self.links[index].mimic_rounding[0];
+                rates[index] = upper_product(
+                    if multiplier == 0. {
+                        0.
+                    } else {
+                        multiplier.next_up()
+                    },
+                    rates[mimic.target],
+                );
+                if !rates[index].is_finite() {
+                    return Err(RobotError::invalid(
+                        &self.links[index].name,
+                        "mimic speed overflow",
+                    ));
+                }
+            }
+        }
+        self.links
+            .iter()
+            .enumerate()
+            .map(|(index, link)| {
+                if link.vertices.is_empty() {
+                    return Ok(0.);
+                }
+                let reach = link.reach_mm();
+                let mut distance = reach;
+                let mut speed = base.translation_mm_s;
+                let mut current = index;
+                let mut count = 1;
+                while let (Some(joint), Some(parent)) =
+                    (&self.links[current].joint, self.links[current].parent)
+                {
+                    speed += match joint.kind {
+                        RobotJointKind::Fixed => 0.,
+                        RobotJointKind::Prismatic => rates[current],
+                        RobotJointKind::Revolute => {
+                            let radius = if current == index {
+                                let axis = Vector3::from_array(joint.axis);
+                                link.vertices
+                                    .iter()
+                                    .map(|p| p.cross(axis).length())
+                                    .fold(0., f64::max)
+                            } else {
+                                distance
+                            };
+                            upper_product(
+                                upper_product(rates[current], 1_f64.to_radians().next_up()),
+                                radius,
+                            )
+                        }
+                    };
+                    distance += joint.origin.position().length();
+                    if joint.kind == RobotJointKind::Prismatic {
+                        distance += joint.limits[0].abs().max(joint.limits[1].abs());
+                    }
+                    current = parent;
+                    count += 1;
+                }
+                speed += upper_product(
+                    upper_product(base.rotation_degrees_s, 1_f64.to_radians().next_up()),
+                    distance,
+                );
+                let bound = if speed == 0. {
+                    0.
+                } else {
+                    (speed + rounding::over(count, speed)).next_up()
+                };
+                if !bound.is_finite() {
+                    return Err(RobotError::invalid(&link.name, "speed bound overflow"));
+                }
+                Ok(bound)
+            })
+            .collect()
+    }
+}
+
+// Inputs are nonnegative bounds. Only zero operands make an exact zero product.
+fn upper_product(a: f64, b: f64) -> f64 {
+    if a == 0. || b == 0. {
+        0.
+    } else {
+        (a * b).next_up()
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use golf::spaces::rounding;
+
+    use super::*;
+
+    #[test]
+    fn subnormal_angular_rates_keep_positive_joint_and_base_speed_bounds() {
+        const RATE: f64 = 1e-322;
+        // Least representable upper bound for the analytic rate * pi / 180 * 10.
+        const MIN_SPEED: f64 = f64::from_bits(4);
+        let part = Part::cuboid(20., 2., 2., None).expect("radial geometry");
+        let mut robot = Robot::new(
+            "base",
+            vec![Part::cuboid(20., 2., 2., None).expect("radial base geometry")],
+        )
+        .expect("base");
+        robot
+            .add_link(
+                0,
+                "tip",
+                vec![part],
+                RobotJoint {
+                    name: "spin".into(),
+                    origin: Location::IDENTITY,
+                    kind: RobotJointKind::Revolute,
+                    axis: [0., 0., 1.],
+                    limits: [-180., 180.],
+                    speed_limit: RATE,
+                },
+            )
+            .expect("spindle");
+        let speeds = robot
+            .speed_bounds(BaseSpeed::default())
+            .expect("joint bounds");
+        assert_eq!(speeds[0], 0.);
+        assert!(speeds[1] >= MIN_SPEED);
+        let speeds = robot
+            .speed_bounds(BaseSpeed {
+                translation_mm_s: 0.,
+                rotation_degrees_s: RATE,
+            })
+            .expect("base bounds");
+        assert!(speeds[0] >= MIN_SPEED);
+        assert_eq!(upper_product(0., RATE), 0.);
+        assert_eq!(upper_product(RATE, 0.), 0.);
+        assert_eq!(upper_product(RATE, RATE), f64::from_bits(1));
+    }
+
+    #[test]
+    fn spindle_speed_uses_radial_geometry_and_ancestor_slider_travel() {
+        let mut robot = Robot::new("base", vec![]).expect("base");
+        let shaft = Part::cuboid(2., 2., 100., None).expect("shaft");
+        let spindle = robot
+            .add_link(
+                0,
+                "shaft",
+                vec![shaft],
+                RobotJoint {
+                    name: "spin".into(),
+                    origin: Location::IDENTITY,
+                    kind: RobotJointKind::Revolute,
+                    axis: [0., 0., 1.],
+                    limits: [-180., 180.],
+                    speed_limit: 1_f64.to_degrees(),
+                },
+            )
+            .expect("spindle");
+        robot
+            .add_link(
+                spindle,
+                "slider",
+                vec![Part::cuboid(2., 2., 2., None).expect("cube")],
+                RobotJoint {
+                    name: "slide".into(),
+                    origin: Location::translation(10., 0., 0.).expect("offset"),
+                    kind: RobotJointKind::Prismatic,
+                    axis: [1., 0., 0.],
+                    limits: [-20., 30.],
+                    speed_limit: 5.,
+                },
+            )
+            .expect("slider");
+        let speed = robot.speed_bounds(BaseSpeed::default()).expect("bounds");
+        assert_eq!(speed[0], 0.);
+        let radial = 2_f64.sqrt();
+        assert!((speed[1] - radial).abs() <= rounding::over(8, 100.));
+        let expected = 5. + 10. + 30. + 3_f64.sqrt();
+        assert!((speed[2] - expected).abs() <= rounding::over(16, 100.));
+        const STEP: f64 = 0.001;
+        let a = robot.state(&[0., 29.], Location::IDENTITY).expect("pose");
+        let b = robot
+            .state(&[STEP.to_degrees(), 29. + 5. * STEP], Location::IDENTITY)
+            .expect("pose");
+        robot.links.iter().enumerate().for_each(|(i, link)| {
+            link.vertices.iter().for_each(|p| {
+                let movement = (a.placements[i].point(*p) - b.placements[i].point(*p)).length();
+                assert!(movement <= speed[i] * STEP);
+            });
+        });
     }
 }
