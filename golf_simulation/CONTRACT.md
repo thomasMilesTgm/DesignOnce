@@ -80,3 +80,7 @@ relationships carry conversion and evaluation uncertainty into limits, clearance
 pose is rejected if its uncertainty interval cannot certify its limits. Revolute placement reduces
 degrees modulo 360 before radians conversion and preserves unwrapped positions for mimics and
 limits. Mesh motion geometry includes only vertices referenced by triangles.
+
+`RobotState::enclosures` exposes clearance capsules in world coordinates without allocating.
+It omits empty links, preserves link order and refuses invalid states. Growth and query-specific
+arithmetic allowances are not included.

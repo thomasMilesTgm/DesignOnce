@@ -430,3 +430,7 @@ runs are retained. RPO measurements use its collision primitives and meshes. ReB
 follows its target; its ten links consume seven independent position inputs. These host results
 cannot establish performance against fore's QNX measurements of 30 µs and 175 µs. The implementation
 has no QNX runtime dependency, but was not built or timed on QNX.
+
+`RobotState::enclosures()` returns the world-frame capsules used by clearance, in millimetres,
+with their link indices. Empty links are omitted. This allocation-free view is for display;
+use `clearance` for certification, which also accounts for growth and arithmetic rounding.

@@ -48,4 +48,4 @@ queries, including failures, do not allocate; model construction and URDF import
 operations.
 
 See [the robot guide](GUIDE.md#kinematic-robots) for units, input ordering, guarantees, and external
-model benchmarks. Bounding volumes are private implementation details.
+model benchmarks. `RobotState::enclosures` exposes read-only clearance capsules for display.

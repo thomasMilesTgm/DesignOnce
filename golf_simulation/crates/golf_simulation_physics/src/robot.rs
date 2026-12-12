@@ -1005,6 +1005,40 @@ impl Capsule {
     }
 }
 
+/// A world-frame capsule used by the robot's clearance query, before growth.
+#[derive(Clone, Copy, Debug)]
+pub struct RobotEnclosure {
+    /// Index in the robot's links.
+    pub link: usize,
+    /// Segment endpoints in millimetres.
+    pub segment_mm: [[f64; 3]; 2],
+    /// Capsule radius in millimetres, including geometry enclosure rounding.
+    pub radius_mm: f64,
+}
+
+impl RobotState<'_> {
+    /// The clearance capsules in link order, omitting links without geometry, without allocation.
+    /// Query-specific arithmetic allowances and caller growth are not included.
+    ///
+    /// # Errors
+    /// [`RobotQueryError`] when the state is invalid.
+    pub fn enclosures(&self) -> Result<impl Iterator<Item = RobotEnclosure> + '_, RobotQueryError> {
+        self.placements()?;
+        Ok(self
+            .robot
+            .links
+            .iter()
+            .enumerate()
+            .filter_map(|(link, model)| {
+                model.capsule.as_ref().map(|capsule| RobotEnclosure {
+                    link,
+                    segment_mm: self.segments[link].map(|point| point.to_array()),
+                    radius_mm: capsule.radius,
+                })
+            }))
+    }
+}
+
 /// A lower separation bound and the link pair that determines it.
 #[derive(Clone, Copy, Debug)]
 pub struct RobotClearance {

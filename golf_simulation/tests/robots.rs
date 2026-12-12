@@ -211,6 +211,7 @@ fn successful_and_failed_queries_allocate_nothing() -> TestResult {
         a.update(&[0.5], Location::IDENTITY)?;
         assert!(a.clearance(&growth, &b, &growth)?.is_some());
         a.displacement_bounds(&b, &mut output)?;
+        assert_eq!(a.enclosures()?.count(), 1);
     }
     let success = ALLOCATIONS.with(|count| count.replace(None));
     assert_eq!(success, Some(0));
@@ -239,6 +240,7 @@ fn successful_and_failed_queries_allocate_nothing() -> TestResult {
     for _ in 0..1000 {
         assert!(a.update(&[], Location::IDENTITY).is_err());
         assert!(a.placements().is_err());
+        assert!(a.enclosures().is_err());
         assert!(a.clearance(&growth, &b, &growth).is_err());
         assert!(b.clearance(&growth, &a, &growth).is_err());
         assert!(a.displacement_bounds(&b, &mut output).is_err());
@@ -336,4 +338,37 @@ fn guide_robot_example_matches_documented_source() {
         .expect("test body");
     let normalize = |text: &str| text.split_whitespace().collect::<String>();
     assert_eq!(normalize(&guide), normalize(test));
+}
+
+#[test]
+fn displayed_enclosures_follow_placements_and_reject_invalid_states() -> TestResult {
+    let mut robot = Robot::new("empty", vec![])?;
+    robot.add_link(
+        0,
+        "cube",
+        vec![Part::cuboid(2., 2., 2., None)?],
+        RobotJoint {
+            name: "slide".into(),
+            origin: Location::IDENTITY,
+            kind: RobotJointKind::Prismatic,
+            axis: [1., 0., 0.],
+            limits: [0., 10.],
+            speed_limit: 1.,
+        },
+    )?;
+    let mut state = robot.state(&[0.], Location::IDENTITY)?;
+    let original = state.enclosures()?.collect::<Vec<_>>();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].link, 1);
+    state.update(&[5.], Location::translation(10., 0., 0.)?)?;
+    let moved = state.enclosures()?.collect::<Vec<_>>();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].radius_mm, original[0].radius_mm);
+    assert_eq!(
+        moved[0].segment_mm,
+        original[0].segment_mm.map(|[x, y, z]| [x + 15., y, z]),
+    );
+    assert!(state.update(&[11.], Location::IDENTITY).is_err());
+    assert!(state.enclosures().is_err());
+    Ok(())
 }
