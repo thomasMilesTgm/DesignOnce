@@ -84,3 +84,9 @@ limits. Mesh motion geometry includes only vertices referenced by triangles.
 `RobotState::enclosures` exposes clearance capsules in world coordinates without allocating.
 It omits empty links, preserves link order and refuses invalid states. Growth and query-specific
 arithmetic allowances are not included.
+
+`Robot::speed_bounds_with(base, rates)` accepts enforced independent joint rate limits in
+state-position order, in degrees/s or mm/s. Rates must be finite and nonnegative, with one entry
+per independent joint; invalid inputs return named errors. Mimic joints follow their targets.
+`speed_bounds` uses the imported joint limits. Both methods round bounds outward, including
+positive subnormal rates. Callers must enforce the rates used to construct their bounds.

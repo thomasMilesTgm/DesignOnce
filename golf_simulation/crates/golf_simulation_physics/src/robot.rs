@@ -756,12 +756,38 @@ pub struct BaseSpeed {
 
 impl Robot {
     /// Upper bounds in mm/s for every link's points, over all positions within joint limits.
-    /// The bounds assume base and independent joint rates stay within their supplied limits.
+    /// The bounds assume the base rates and imported independent joint speed limits are enforced.
     ///
     /// # Errors
     /// [`RobotError::Invalid`] for negative or non-finite base rates, or arithmetic overflow.
     pub fn speed_bounds(&self, base: BaseSpeed) -> Result<Vec<f64>, RobotError> {
+        let mut rates = vec![0.; self.joint_count];
+        self.links.iter().for_each(|link| {
+            if let (Some(index), Some(joint)) = (link.position_index, &link.joint) {
+                rates[index] = joint.speed_limit;
+            }
+        });
+        self.speed_bounds_with(base, &rates)
+    }
+
+    /// Upper point-speed bounds in mm/s, assuming the supplied base and joint rates are enforced.
+    /// Rates use independent state-position order, in degrees/s for revolute joints and mm/s for
+    /// prismatic joints. Mimic rates follow their targets, including chained multipliers.
+    ///
+    /// # Errors
+    /// [`RobotError::Invalid`] for a wrong rate count, negative or non-finite rates, or overflow.
+    pub fn speed_bounds_with(
+        &self,
+        base: BaseSpeed,
+        rates: &[f64],
+    ) -> Result<Vec<f64>, RobotError> {
         use golf::spaces::rounding;
+        if rates.len() != self.joint_count {
+            return Err(RobotError::invalid(
+                "joint rates",
+                "wrong independent joint rate count",
+            ));
+        }
         if [base.translation_mm_s, base.rotation_degrees_s]
             .iter()
             .any(|v| !v.is_finite() || *v < 0.)
@@ -774,8 +800,21 @@ impl Robot {
         let mut rates = self
             .links
             .iter()
-            .map(|l| l.joint.as_ref().map_or(0., |j| j.speed_limit))
-            .collect::<Vec<_>>();
+            .map(|link| {
+                let rate = link.position_index.map_or(0., |index| rates[index]);
+                if !rate.is_finite() || rate < 0. {
+                    let name = link
+                        .joint
+                        .as_ref()
+                        .map_or(link.name.as_str(), |joint| &joint.name);
+                    return Err(RobotError::invalid(
+                        name,
+                        "rate must be nonnegative and finite",
+                    ));
+                }
+                Ok(rate)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         for &index in &self.mimic_order {
             if let Some(mimic) = self.links[index].mimic {
                 let multiplier = mimic.multiplier.abs() + self.links[index].mimic_rounding[0];
@@ -901,6 +940,12 @@ mod speed_tests {
             .expect("joint bounds");
         assert_eq!(speeds[0], 0.);
         assert!(speeds[1] >= MIN_SPEED);
+        assert_eq!(
+            robot
+                .speed_bounds_with(BaseSpeed::default(), &[RATE])
+                .expect("custom tiny rate"),
+            speeds,
+        );
         let speeds = robot
             .speed_bounds(BaseSpeed {
                 translation_mm_s: 0.,

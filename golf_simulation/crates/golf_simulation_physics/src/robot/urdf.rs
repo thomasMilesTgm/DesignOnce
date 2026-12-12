@@ -545,6 +545,10 @@ mod mimic_tests {
             )
             .expect("tool");
         let speeds = robot.speed_bounds(BaseSpeed::default()).expect("bounds");
+        let tighter = robot
+            .speed_bounds_with(BaseSpeed::default(), &[25.])
+            .expect("custom mimic rates");
+        assert_eq!(tighter[4], speeds[4] / 4.);
         assert!(speeds[4] >= 800.);
         assert!((speeds[4] - 800.).abs() <= rounding::over(16, 800.));
         let a = robot.state(&[20.], Location::IDENTITY).expect("state");

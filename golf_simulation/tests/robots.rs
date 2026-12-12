@@ -372,3 +372,72 @@ fn displayed_enclosures_follow_placements_and_reject_invalid_states() -> TestRes
     assert!(state.enclosures().is_err());
     Ok(())
 }
+
+#[test]
+fn supplied_rates_scale_a_prismatic_chain_and_reject_invalid_inputs() -> TestResult {
+    use golf::spaces::rounding;
+    use golf_simulation::physics::robot::RobotError;
+
+    let mut robot = Robot::new("base", vec![])?;
+    let first = robot.add_link(
+        0,
+        "first",
+        vec![Part::cuboid(2., 2., 2., None)?],
+        RobotJoint {
+            name: "slide_one".into(),
+            origin: Location::IDENTITY,
+            kind: RobotJointKind::Prismatic,
+            axis: [1., 0., 0.],
+            limits: [0., 10.],
+            speed_limit: 8.,
+        },
+    )?;
+    robot.add_link(
+        first,
+        "second",
+        vec![Part::cuboid(2., 2., 2., None)?],
+        RobotJoint {
+            name: "slide_two".into(),
+            origin: Location::IDENTITY,
+            kind: RobotJointKind::Prismatic,
+            axis: [0., 1., 0.],
+            limits: [0., 10.],
+            speed_limit: 4.,
+        },
+    )?;
+    let base = BaseSpeed::default();
+    let imported = robot.speed_bounds(base)?;
+    let tighter = robot.speed_bounds_with(base, &[2., 1.])?;
+    assert_eq!(
+        imported,
+        vec![
+            0.,
+            (8. + rounding::over(2, 8.)).next_up(),
+            (12. + rounding::over(3, 12.)).next_up()
+        ]
+    );
+    assert_eq!(
+        tighter,
+        vec![
+            0.,
+            (2. + rounding::over(2, 2.)).next_up(),
+            (3. + rounding::over(3, 3.)).next_up()
+        ]
+    );
+    assert_eq!(
+        tighter,
+        imported.iter().map(|speed| speed / 4.).collect::<Vec<_>>()
+    );
+    assert_eq!(robot.speed_bounds_with(base, &[0., 0.])?, vec![0.; 3]);
+    for rates in [vec![], vec![1.], vec![1., 2., 3.]] {
+        assert!(matches!(robot.speed_bounds_with(base, &rates),
+            Err(RobotError::Invalid { name, reason: "wrong independent joint rate count" })
+                if name == "joint rates"));
+    }
+    for rate in [-1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(robot.speed_bounds_with(base, &[1., rate]),
+            Err(RobotError::Invalid { name, reason: "rate must be nonnegative and finite" })
+                if name == "slide_two"));
+    }
+    Ok(())
+}

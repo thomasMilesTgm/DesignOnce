@@ -43,6 +43,12 @@ Python API and system recordings.
 `golf_simulation::physics::robot` builds trees of golf parts with fixed, revolute, and prismatic
 joints, or imports URDF collision geometry. `RobotState` reuses storage for forward kinematics,
 conservative clearance with per-link growth, and containment certificates between two poses.
+`Robot::speed_bounds_with(base, rates)` accepts enforced independent joint rate limits in
+state-position order, in degrees/s or mm/s. Rates must be finite and nonnegative, with one entry
+per independent joint; invalid inputs return named errors. Mimic joints follow their targets.
+`speed_bounds` uses the imported joint limits. Both methods round bounds outward, including
+positive subnormal rates. Callers must enforce the rates used to construct their bounds.
+
 `Robot::speed_bounds` bounds every link's point speed over all joint positions. State updates and
 queries, including failures, do not allocate; model construction and URDF import are setup
 operations.

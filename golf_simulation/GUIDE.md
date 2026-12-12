@@ -434,3 +434,9 @@ has no QNX runtime dependency, but was not built or timed on QNX.
 `RobotState::enclosures()` returns the world-frame capsules used by clearance, in millimetres,
 with their link indices. Empty links are omitted. This allocation-free view is for display;
 use `clearance` for certification, which also accounts for growth and arithmetic rounding.
+
+`Robot::speed_bounds_with(base, rates)` accepts enforced independent joint rate limits in
+state-position order, in degrees/s or mm/s. Rates must be finite and nonnegative, with one entry
+per independent joint; invalid inputs return named errors. Mimic joints follow their targets.
+`speed_bounds` uses the imported joint limits. Both methods round bounds outward, including
+positive subnormal rates. Callers must enforce the rates used to construct their bounds.
