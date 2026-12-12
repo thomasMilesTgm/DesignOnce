@@ -119,6 +119,7 @@ pub struct RobotLink {
     mimic: Option<RobotMimic>,
     mimic_rounding: [f64; 2],
     vertices: Vec<Vector3>,
+    capsule: Option<Capsule>,
 }
 
 impl RobotLink {
@@ -211,7 +212,9 @@ impl RobotLink {
                 Err(_) => return Err(RobotError::invalid(name, "invalid geometry enclosure")),
             }
         }
+        let capsule = Capsule::fit(&vertices);
         Ok(Self {
+            capsule,
             name: name.into(),
             parts,
             parent: None,
@@ -298,10 +301,14 @@ impl Robot {
                 "invalid position or speed limits",
             ));
         }
-        let axis = Vector3::from_array(joint.axis)
-            .try_normalize()
-            .filter(|a| a.is_finite())
-            .ok_or_else(|| RobotError::invalid(&joint.name, "axis must be finite and nonzero"))?;
+        let axis = if joint.kind == RobotJointKind::Fixed {
+            Vector3::X
+        } else {
+            Vector3::from_array(joint.axis)
+        }
+        .try_normalize()
+        .filter(|a| a.is_finite())
+        .ok_or_else(|| RobotError::invalid(&joint.name, "axis must be finite and nonzero"))?;
         joint.axis = axis.to_array();
         let mut link = RobotLink::new(name, parts)?;
         link.parent = Some(parent);
@@ -383,6 +390,7 @@ pub struct RobotState<'a> {
     placements: Vec<Location>,
     joint_positions: Vec<f64>,
     joint_rounding: Vec<f64>,
+    segments: Vec<[Vector3; 2]>,
     valid: bool,
 }
 
@@ -397,6 +405,7 @@ impl Robot {
             placements: vec![Location::IDENTITY; self.links.len()],
             joint_positions: vec![0.; self.links.len()],
             joint_rounding: vec![0.; self.links.len()],
+            segments: vec![[Vector3::ZERO; 2]; self.links.len()],
             valid: false,
         };
         state.update(positions, base)?;
@@ -517,12 +526,19 @@ impl RobotState<'_> {
                 _ => base,
             };
             self.placements[index] = placement;
+            if let Some(capsule) = &link.capsule {
+                self.segments[index] = capsule.segment.map(|p| placement.point(p));
+                if self.segments[index].iter().any(|p| !p.is_finite()) {
+                    return Err(RobotQueryError { robot: 0, link: Some(index), reason: "placed geometry overflow" });
+                }
+            }
         }
         self.valid = true;
         Ok(())
     }
 
-    /// Placements in [`Robot::links`] order, transforming the original link geometry into world coordinates.
+    /// Placements in [`Robot::links`] order, transforming the original link geometry into world
+    /// coordinates.
     ///
     /// # Errors
     /// [`RobotQueryError`] after an unsuccessful update.
@@ -829,3 +845,214 @@ mod speed_tests {
         });
     }
 }
+
+struct Capsule {
+    segment: [Vector3; 2],
+    radius: f64,
+}
+
+impl Capsule {
+    fn fit(vertices: &[Vector3]) -> Option<Self> {
+        use golf::spaces::rounding;
+        let first = *vertices.first()?;
+        let (min, max) = vertices
+            .iter()
+            .fold((first, first), |(min, max), p| (min.min(*p), max.max(*p)));
+        let extent = max - min;
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+        let centre = min / 2. + max / 2.;
+        let mut segment = [centre; 2];
+        segment[0][axis] = min[axis];
+        segment[1][axis] = max[axis];
+        let radius = vertices
+            .iter()
+            .map(|p| golf::spaces::segment_distance(&segment, *p))
+            .fold(0., f64::max);
+        Some(Self {
+            segment,
+            radius: (radius + rounding::of(rounding::size_of(vertices.iter().copied()))).next_up(),
+        })
+    }
+}
+
+/// A lower separation bound and the link pair that determines it.
+#[derive(Clone, Copy, Debug)]
+pub struct RobotClearance {
+    /// A lower bound in millimetres; a nonpositive result does not prove that the geometry
+    /// overlaps.
+    pub distance_mm: f64,
+    /// Index in the first robot's links. This pair need not be the nearest pair of actual CAD
+    /// surfaces.
+    pub first_link: usize,
+    /// Index in the second robot's links.
+    pub second_link: usize,
+}
+
+impl RobotState<'_> {
+    /// A lower bound on distance between both robots after each link grows by its supplied distance
+    /// in millimetres.
+    /// Returns `None` when either robot has no geometry; the query allocates no memory.
+    ///
+    /// # Errors
+    /// [`RobotQueryError`] for invalid states, growth counts, negative or non-finite growth, or
+    /// arithmetic overflow.
+    pub fn clearance(
+        &self,
+        growth_mm: &[f64],
+        other: &RobotState<'_>,
+        other_growth_mm: &[f64],
+    ) -> Result<Option<RobotClearance>, RobotQueryError> {
+        use golf::spaces::rounding;
+        self.placements()?;
+        other.placements().map_err(|e| RobotQueryError { robot: 1, ..e })?;
+        for (robot, (state, growth)) in [(self, growth_mm), (other, other_growth_mm)].into_iter().enumerate() {
+            if growth.len() != state.robot.links.len() {
+                return Err(RobotQueryError { robot, link: None,
+                    reason: "expected one growth distance per link" });
+            }
+            if let Some(link) = growth.iter().position(|g| !g.is_finite() || *g < 0.) {
+                return Err(RobotQueryError { robot, link: Some(link),
+                    reason: "growth must be nonnegative and finite" });
+            }
+        }
+        let mut nearest: Option<RobotClearance> = None;
+        for (i, a) in self.robot.links.iter().enumerate() {
+            let Some(a) = &a.capsule else {
+                continue;
+            };
+            for (j, b) in other.robot.links.iter().enumerate() {
+                let Some(b) = &b.capsule else {
+                    continue;
+                };
+                let first = self.segments[i];
+                let second = other.segments[j];
+                let origin = first[0];
+                let (_, _, distance) = golf::spaces::segments_nearest(
+                    &first.map(|p| p - origin),
+                    &second.map(|p| p - origin),
+                );
+                let size = rounding::size_of(first.into_iter().chain(second))
+                    + a.radius
+                    + b.radius
+                    + growth_mm[i]
+                    + other_growth_mm[j];
+                let allowance =
+                    rounding::over(self.robot.links.len() + other.robot.links.len(), size);
+                let bound = (distance
+                    - a.radius
+                    - b.radius
+                    - growth_mm[i]
+                    - other_growth_mm[j]
+                    - allowance)
+                    .next_down();
+                if !bound.is_finite() {
+                    return Err(RobotQueryError { robot: 0, link: Some(i), reason: "distance overflow" });
+                }
+                if nearest.is_none_or(|best| bound < best.distance_mm) {
+                    nearest = Some(RobotClearance {
+                        distance_mm: bound,
+                        first_link: i,
+                        second_link: j,
+                    });
+                }
+            }
+        }
+        Ok(nearest)
+    }
+}
+
+#[cfg(test)]
+mod clearance_tests {
+    use super::*;
+
+    #[test]
+    fn random_poses_bound_exact_golf_distance_with_growth_and_large_translations() {
+        let part = Part::cuboid(40., 6., 4., None).expect("box");
+        let robot = Robot::new("link", vec![part.snapshot()]).expect("model");
+        let mut seed = 7_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / 9007199254740992.
+        };
+        let mut largest_slack: f64 = 0.;
+        for offset in [0., 1e6, 1073741824.] {
+            for _ in 0..32 {
+                let turn = next() * 360.;
+                let a = (Location::translation(offset, 0., 0.).expect("finite")
+                    * Location::rotation(0., 0., turn).expect("rotation"))
+                .expect("compose");
+                let b = (Location::translation(offset + 80. + next() * 50., next() * 20., 0.)
+                    .expect("finite")
+                    * Location::rotation(next() * 90., next() * 90., next() * 360.)
+                        .expect("rotation"))
+                .expect("compose");
+                let states = [
+                    robot.state(&[], a).expect("pose"),
+                    robot.state(&[], b).expect("pose"),
+                ];
+                let growth = [next() * 3., next() * 3.];
+                let bound = states[0]
+                    .clearance(&[growth[0]], &states[1], &[growth[1]])
+                    .expect("query")
+                    .expect("geometry");
+                let mut placed_a = part.fork().expect("editable part");
+                let mut placed_b = part.fork().expect("editable part");
+                placed_a.move_by(&a).expect("place");
+                placed_b.move_by(&b).expect("place");
+                let exact = placed_a
+                    .distance_to(&placed_b)
+                    .expect("exact golf distance")
+                    .distance;
+                let grown = (exact - growth[0] - growth[1]).max(0.);
+                assert!(
+                    bound.distance_mm <= grown,
+                    "bound {} exceeds {grown}",
+                    bound.distance_mm
+                );
+                assert_eq!((bound.first_link, bound.second_link), (0, 0));
+                largest_slack = largest_slack.max(grown - bound.distance_mm);
+            }
+        }
+        eprintln!("box random-pose maximum clearance slack: {largest_slack} mm");
+    }
+
+    #[test]
+    fn containment_and_grown_overlap_do_not_report_positive_clearance() {
+        let large = Robot::new(
+            "outer",
+            vec![Part::cuboid(20., 20., 20., None).expect("box")],
+        )
+        .expect("model");
+        let small =
+            Robot::new("inner", vec![Part::cuboid(2., 2., 2., None).expect("box")]).expect("model");
+        let a = large.state(&[], Location::IDENTITY).expect("pose");
+        let b = small.state(&[], Location::IDENTITY).expect("pose");
+        assert!(
+            a.clearance(&[0.], &b, &[0.])
+                .expect("query")
+                .expect("geometry")
+                .distance_mm
+                <= 0.
+        );
+        let far = small
+            .state(&[], Location::translation(100., 0., 0.).expect("finite"))
+            .expect("pose");
+        assert!(
+            a.clearance(&[100.], &far, &[0.])
+                .expect("query")
+                .expect("geometry")
+                .distance_mm
+                <= 0.
+        );
+        assert!(a.clearance(&[-1.], &b, &[0.]).is_err());
+    }
+}
+

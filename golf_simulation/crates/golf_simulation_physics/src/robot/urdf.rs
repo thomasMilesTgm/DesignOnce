@@ -16,6 +16,8 @@ use super::RobotError;
 use super::RobotJoint;
 use super::RobotJointKind;
 
+/// Design limit on raw and converted mimic multipliers, restricting amplification of input rounding.
+const MAX_MIMIC_MULTIPLIER: f64 = 1e6;
 const MM_PER_METRE: f64 = 1000.;
 /// STL facets stay separate at sharp edges; this does not change their geometry.
 const STL_FACE_ANGLE_DEGREES: f64 = 30.;
@@ -42,7 +44,8 @@ impl Robot {
     ///
     /// # Errors
     /// [`RobotError`] names invalid links, joints, unsupported geometry, unresolved files, or malformed XML.
-    /// Mesh scale must be positive; mimic, floating, and planar joints are rejected.
+    /// Mesh scale must be positive; floating and planar joints are rejected.
+    /// Mimic joints retain independent position inputs and limits; callers supply their coordinated positions.
     pub fn from_urdf(
         xml: &str,
         mut read_mesh: impl FnMut(&str) -> std::io::Result<Vec<u8>>,
@@ -185,9 +188,6 @@ impl Robot {
                 {
                     return Err(e.error("parent or child link does not exist"));
                 }
-                if e.child("mimic").is_some() {
-                    return Err(e.error("mimic joints are unsupported"));
-                }
                 let kind = match node.attribute("type") {
                     Some("fixed") => RobotJointKind::Fixed,
                     Some("revolute" | "continuous") => RobotJointKind::Revolute,
@@ -295,7 +295,269 @@ impl Robot {
                 return Err(RobotError::invalid("URDF", "disconnected joint cycle"));
             }
         }
+        for node in root.children().filter(|n| n.has_tag_name("joint")) {
+            let e = Element::new(node)?;
+            let Some(mimic) = e.child("mimic") else {
+                continue;
+            };
+            let target_name = mimic
+                .attribute("joint")
+                .ok_or_else(|| e.error("missing mimic target"))?;
+            let target = robot
+                .links
+                .iter()
+                .position(|l| l.joint.as_ref().is_some_and(|j| j.name == target_name))
+                .ok_or_else(|| e.error("mimic target does not exist"))?;
+            let index = robot
+                .links
+                .iter()
+                .position(|l| l.joint.as_ref().is_some_and(|j| j.name == e.name))
+                .ok_or_else(|| e.error("missing mimic joint"))?;
+            let unit = |index: usize| -> Result<f64, RobotError> {
+                match robot.links[index].joint.as_ref().map(|j| j.kind) {
+                    Some(RobotJointKind::Revolute) => Ok(1_f64.to_degrees()),
+                    Some(RobotJointKind::Prismatic) => Ok(MM_PER_METRE),
+                    _ => Err(e.error("mimic requires moving joints")),
+                }
+            };
+            let raw_multiplier = e
+                .numbers::<1>(mimic.attribute("multiplier"))?
+                .unwrap_or([1.])[0];
+            let multiplier = raw_multiplier * (unit(index)? / unit(target)?);
+            let raw_offset = e.numbers::<1>(mimic.attribute("offset"))?.unwrap_or([0.])[0];
+            let offset = raw_offset * unit(index)?;
+            if !multiplier.is_finite() || !offset.is_finite() {
+                return Err(e.error("mimic conversion overflow"));
+            }
+            if raw_multiplier.abs() > MAX_MIMIC_MULTIPLIER
+                || multiplier.abs() > MAX_MIMIC_MULTIPLIER
+            {
+                return Err(e.error("mimic multiplier magnitude exceeds 1000000"));
+            }
+            robot.links[index].mimic_rounding = [
+                if unit(index)? == unit(target)? {
+                    0.
+                } else {
+                    golf::spaces::rounding::over(3, multiplier.abs()).next_up()
+                },
+                if raw_offset == 0. {
+                    0.
+                } else {
+                    golf::spaces::rounding::over(2, offset.abs()).next_up()
+                },
+            ];
+            robot.links[index].mimic = Some(super::RobotMimic {
+                target,
+                multiplier,
+                offset,
+            });
+        }
+        let mut resolved = robot
+            .links
+            .iter()
+            .map(|l| l.mimic.is_none())
+            .collect::<Vec<_>>();
+        while resolved.iter().any(|done| !done) {
+            let before = robot.mimic_order.len();
+            for (index, link) in robot.links.iter().enumerate() {
+                if let Some(mimic) = link.mimic {
+                    if !resolved[index] && resolved[mimic.target] {
+                        robot.mimic_order.push(index);
+                        resolved[index] = true;
+                    }
+                }
+            }
+            if before == robot.mimic_order.len() {
+                let name = robot
+                    .links
+                    .iter()
+                    .zip(&resolved)
+                    .find(|(_, done)| !**done)
+                    .and_then(|(l, _)| l.joint.as_ref())
+                    .map_or("URDF", |j| j.name.as_str());
+                return Err(RobotError::invalid(name, "mimic cycle"));
+            }
+        }
+        robot.joint_count = 0;
+        robot.links.iter_mut().for_each(|link| {
+            link.position_index = if link.mimic.is_none()
+                && link
+                    .joint
+                    .as_ref()
+                    .is_some_and(|j| j.kind != RobotJointKind::Fixed)
+            {
+                let index = robot.joint_count;
+                robot.joint_count += 1;
+                Some(index)
+            } else {
+                None
+            };
+        });
         Ok(robot)
+    }
+}
+
+#[cfg(test)]
+mod mimic_tests {
+    use golf::spaces::rounding;
+
+    use super::*;
+    use crate::robot::BaseSpeed;
+
+    const MODEL: &str = r#"<robot name="m">
+        <link name="base"/><link name="follower"/><link name="leader"/><link name="chained"/>
+        <joint name="follow" type="prismatic"><parent link="base"/><child link="follower"/>
+          <limit lower="-1" upper="1" velocity="0.001"/>
+          <mimic joint="drive" multiplier="-2" offset="0.01"/></joint>
+        <joint name="drive" type="prismatic"><parent link="base"/><child link="leader"/>
+          <limit lower="-1" upper="1" velocity="0.1"/></joint>
+        <joint name="chain" type="prismatic"><parent link="follower"/><child link="chained"/>
+          <limit lower="-2" upper="2" velocity="0.001"/>
+          <mimic joint="follow" multiplier="3" offset="0.02"/></joint>
+        </robot>"#;
+
+    #[test]
+    fn subnormal_mimic_rate_survives_later_amplification() {
+        const STEP_MM: f64 = 1e-170;
+        const SECONDS: f64 = 1.0120112665365531e150;
+        const MIN_SPEED_MM_S: f64 = 0.00988131291682493;
+        let mut xml = String::from(
+            "<robot name='r'><link name='base'/><link name='drive_link'/>
+            <joint name='drive' type='prismatic'><parent link='base'/><child link='drive_link'/>
+            <limit lower='-1e147' upper='1e147' velocity='1e-323'/></joint>",
+        );
+        for index in 0..55 {
+            let target = if index == 0 {
+                "drive".into()
+            } else {
+                format!("copy{}", index - 1)
+            };
+            let multiplier = if index == 0 { "1e-6" } else { "1e6" };
+            xml.push_str(&format!(
+                "<link name='link{index}'/>
+                <joint name='copy{index}' type='prismatic'>
+                <parent link='base'/><child link='link{index}'/>
+                <limit lower='-1e147' upper='1e147' velocity='1'/>
+                <mimic joint='{target}' multiplier='{multiplier}'/></joint>"
+            ));
+        }
+        xml.push_str("</robot>");
+        let mut robot = Robot::from_urdf(&xml, |_| panic!("no meshes")).expect("mimic chain");
+        let tool = robot
+            .add_link(
+                56,
+                "tool",
+                vec![Part::cuboid(2., 2., 2., None).expect("cube")],
+                RobotJoint {
+                    name: "mount".into(),
+                    origin: Location::IDENTITY,
+                    kind: RobotJointKind::Fixed,
+                    axis: [0.; 3],
+                    limits: [0.; 2],
+                    speed_limit: 0.,
+                },
+            )
+            .expect("tool");
+        let speeds = robot
+            .speed_bounds(BaseSpeed::default())
+            .expect("finite speed bounds");
+        assert!(speeds[tool] >= MIN_SPEED_MM_S);
+        let a = robot.state(&[0.], Location::IDENTITY).expect("start");
+        let b = robot.state(&[STEP_MM], Location::IDENTITY).expect("end");
+        let displacement = (b.placements().expect("valid")[tool].position()
+            - a.placements().expect("valid")[tool].position())
+        .length();
+        assert!(displacement / SECONDS <= speeds[tool]);
+    }
+
+    #[test]
+    fn mimic_resolves_forward_targets_chains_offsets_and_target_speed() {
+        let mut robot = Robot::from_urdf(MODEL, |_| panic!("no meshes")).expect("mimic model");
+        assert_eq!(robot.joint_count(), 1);
+        assert_eq!(robot.links()[1].position_index(), None);
+        assert_eq!(robot.links()[2].position_index(), Some(0));
+        let state = robot.state(&[20.], Location::IDENTITY).expect("position");
+        assert_eq!(state.placements().expect("valid")[1].position().x, -30.);
+        assert_eq!(state.placements().expect("valid")[3].position().x, -100.);
+        assert!(robot.state(&[600.], Location::IDENTITY).is_err());
+        assert!(robot.state(&[20., 30.], Location::IDENTITY).is_err());
+        // Geometry on the child includes the dependent joint's motion and its dependent ancestor.
+        robot
+            .add_link(
+                3,
+                "tool",
+                vec![Part::cuboid(2., 2., 2., None).expect("cube")],
+                RobotJoint {
+                    name: "mount".into(),
+                    origin: Location::IDENTITY,
+                    kind: RobotJointKind::Fixed,
+                    axis: [0.; 3],
+                    limits: [0.; 2],
+                    speed_limit: 0.,
+                },
+            )
+            .expect("tool");
+        let speeds = robot.speed_bounds(BaseSpeed::default()).expect("bounds");
+        assert!(speeds[4] >= 800.);
+        assert!((speeds[4] - 800.).abs() <= rounding::over(16, 800.));
+        let a = robot.state(&[20.], Location::IDENTITY).expect("state");
+        let b = robot.state(&[21.], Location::IDENTITY).expect("state");
+        let movement = (a.placements().expect("valid")[4].position()
+            - b.placements().expect("valid")[4].position())
+        .length();
+        assert_eq!(movement, 8.);
+        assert!(movement <= speeds[4] * 0.01);
+        let zero = Robot::from_urdf(
+            &MODEL.replace("multiplier=\"-2\"", "multiplier=\"0\""),
+            |_| panic!("no meshes"),
+        )
+        .expect("constant mimic");
+        assert_eq!(
+            zero.state(&[500.], Location::IDENTITY)
+                .expect("constant position")
+                .placements()
+                .expect("valid")[1]
+                .position()
+                .x,
+            10.
+        );
+    }
+
+    #[test]
+    fn mimic_rejects_missing_nonfinite_and_cyclic_relationships_by_joint_name() {
+        for (from, to) in [
+            ("joint=\"drive\"", "joint=\"absent\""),
+            ("joint=\"drive\"", ""),
+            ("joint=\"drive\"", "joint=\"follow\""),
+            ("joint=\"drive\"", "joint=\"chain\""),
+            ("multiplier=\"-2\"", "multiplier=\"NaN\""),
+            ("offset=\"0.01\"", "offset=\"inf\""),
+        ] {
+            assert!(
+                matches!(Robot::from_urdf(&MODEL.replace(from, to), |_| panic!("no meshes")), Err(RobotError::Invalid { name, .. }) if name == "follow")
+            );
+        }
+    }
+
+    #[test]
+    fn continuous_and_default_mimic_angles_keep_radians_to_degrees_conversion() {
+        let xml = r#"<robot name="r"><link name="base"/><link name="a"/><link name="b"/>
+            <joint name="spin" type="continuous"><parent link="base"/><child link="a"/>
+            <limit velocity="1"/></joint>
+            <joint name="copy" type="continuous"><parent link="base"/><child link="b"/>
+            <limit velocity="0.01"/><mimic joint="spin" offset="1"/></joint></robot>"#;
+        let robot = Robot::from_urdf(xml, |_| panic!("no meshes")).expect("continuous mimic");
+        assert_eq!(robot.joint_count(), 1);
+        let state = robot
+            .state(&[1080.], Location::IDENTITY)
+            .expect("unlimited angle");
+        let expected = Location::rotation(1_f64.to_degrees(), 0., 0.).expect("one radian");
+        assert!(
+            (state.placements().expect("valid")[2].vector(Vector3::Y)
+                - expected.vector(Vector3::Y))
+            .length()
+                <= rounding::of(1080.)
+        );
     }
 }
 

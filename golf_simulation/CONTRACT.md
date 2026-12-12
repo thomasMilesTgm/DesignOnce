@@ -53,3 +53,9 @@ slider blocked by a stop, explicit contact permissions, and invalid inputs.
   axis. Ancestor distances use the triangle inequality along the chain; base rotation adds the
   full reach from the base. Translation and joint contributions add by the velocity triangle
   inequality. The link's own joint uses its geometry's radial extent, not capsule extent.
+- Clearance returns a lower bound on Euclidean separation between the unions of link geometry,
+  each grown by its supplied nonnegative distance in mm. Internal fitted capsules contain every
+  enclosed point: distance to a segment is convex, so enclosing vertices suffice. Their distance
+  minus radii and growth is a lower bound; a nonpositive result is inconclusive, not penetration.
+  The returned indices identify the pair determining the bound, not necessarily the nearest CAD
+  surfaces. Tests compare random placed parts against `golf::clearance` via `Part::distance_to`.
