@@ -28,6 +28,14 @@ pub enum RobotError {
         /// The input requirement that was not met.
         reason: &'static str,
     },
+    /// A visual references a material that has not been defined.
+    #[error("link {link}: material {material} undefined")]
+    UndefinedMaterial {
+        /// The link name.
+        link: String,
+        /// The unresolved material name.
+        material: String,
+    },
     /// Golf could not construct or place a named link's geometry.
     #[error("link {name}: {source}")]
     Geometry {
@@ -116,6 +124,7 @@ pub struct RobotMimic {
 pub struct RobotLink {
     name: String,
     parts: Vec<Part>,
+    visuals: Option<Vec<Part>>,
     parent: Option<usize>,
     joint: Option<RobotJoint>,
     position_index: Option<usize>,
@@ -136,6 +145,11 @@ impl RobotLink {
     pub fn parts(&self) -> &[Part] {
         &self.parts
     }
+    /// Visual CAD geometry in the link frame, with collision geometry when visuals are absent.
+    pub fn visual_parts(&self) -> &[Part] {
+        self.visuals.as_deref().unwrap_or(&self.parts)
+    }
+
     /// The parent link index, or `None` for the base.
     pub fn parent(&self) -> Option<usize> {
         self.parent
@@ -266,6 +280,7 @@ impl RobotLink {
             capsule,
             name: name.into(),
             parts,
+            visuals: None,
             parent: None,
             joint: None,
             position_index: None,
@@ -423,7 +438,7 @@ mod tests {
         let stl = b"solid t\nfacet normal 0 0 1\nouter loop\n\
             vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
         let robot = Robot::from_urdf(xml, |name| {
-            assert_eq!(name, "selected");
+            assert!(matches!(name, "selected" | "unused"));
             Ok(stl.to_vec())
         })
         .expect("triangle mesh imports");

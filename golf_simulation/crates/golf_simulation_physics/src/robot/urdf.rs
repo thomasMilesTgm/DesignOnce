@@ -38,7 +38,7 @@ impl Robot {
         })
     }
 
-    /// Imports every collision element, or visual elements only when a link has no collisions.
+    /// Imports visual and collision geometry separately. Queries use visuals only when collisions are absent.
     /// Boxes, cylinders and spheres become golf solids; STL meshes become triangle-preserving sheets.
     ///
     /// # Inputs
@@ -96,6 +96,12 @@ impl Robot {
                     }
                 })
             })?;
+        let mut materials = root
+            .children()
+            .filter(|node| node.has_tag_name("material"))
+            .filter_map(|node| node.attribute("name").map(|name| (name, node)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut visuals = std::collections::BTreeMap::new();
         let mut links = root
             .children()
             .filter(|n| n.has_tag_name("link"))
@@ -103,107 +109,13 @@ impl Robot {
                 let element = Element::new(node)?;
                 let collisions = node.children().any(|n| n.has_tag_name("collision"));
                 let tag = if collisions { "collision" } else { "visual" };
-                let parts = node
-                    .children()
-                    .filter(|n| n.has_tag_name(tag))
-                    .map(|node| {
-                        let geometry = Element {
-                            node,
-                            name: element.name,
-                        };
-                        let container = geometry
-                            .child("geometry")
-                            .ok_or_else(|| geometry.error("missing geometry"))?;
-                        let mut shapes = container.children().filter(|c| c.is_element());
-                        let shape = shapes
-                            .next()
-                            .ok_or_else(|| geometry.error("missing geometry"))?;
-                        if shapes.next().is_some() {
-                            return Err(geometry.error("expected exactly one geometry shape"));
-                        }
-                        let shape_element = Element {
-                            node: shape,
-                            name: element.name,
-                        };
-                        let scalar = |attribute| -> Result<f64, RobotError> {
-                            let value = shape_element
-                                .numbers::<1>(shape.attribute(attribute))?
-                                .ok_or_else(|| geometry.error("missing primitive dimension"))?[0];
-                            if value <= 0. || !(value * MM_PER_METRE).is_finite() {
-                                return Err(geometry
-                                    .error("primitive dimensions must be positive and finite"));
-                            }
-                            Ok(value * MM_PER_METRE)
-                        };
-                        let built = match shape.tag_name().name() {
-                            "box" => {
-                                let size = shape_element
-                                    .numbers::<3>(shape.attribute("size"))?
-                                    .ok_or_else(|| geometry.error("missing box size"))?;
-                                if size
-                                    .iter()
-                                    .any(|v| *v <= 0. || !(v * MM_PER_METRE).is_finite())
-                                {
-                                    return Err(
-                                        geometry.error("box size must be positive and finite")
-                                    );
-                                }
-                                let [x, y, z] = size.map(|v| v * MM_PER_METRE);
-                                Part::cuboid(x, y, z, None)
-                            }
-                            "cylinder" => {
-                                Part::cylinder(scalar("radius")?, scalar("length")?, None)
-                            }
-                            "sphere" => Part::sphere(scalar("radius")?, None),
-                            "mesh" => {
-                                let filename = shape
-                                    .attribute("filename")
-                                    .ok_or_else(|| shape_element.error("missing mesh filename"))?;
-                                let scale = shape_element
-                                    .numbers::<3>(shape.attribute("scale"))?
-                                    .unwrap_or([1.; 3]);
-                                if scale.iter().any(|v| *v <= 0.) {
-                                    return Err(shape_element.error("mesh scale must be positive"));
-                                }
-                                let bytes =
-                                    read_mesh(filename).map_err(|source| RobotError::Io {
-                                        name: format!("link {} mesh {filename}", element.name),
-                                        source,
-                                    })?;
-                                let build = || -> Result<Part, golf::modelling_api::ModelError> {
-                                    let io = |e: &dyn std::fmt::Display| {
-                                        ModelError::new(ErrorKind::Io, "robot STL", e.to_string())
-                                    };
-                                    let facets =
-                                        golf::facets::read_stl(&bytes).map_err(|e| io(&e))?;
-                                    let scale = Vector3::from_array(scale) * MM_PER_METRE;
-                                    let scaled = golf::facets::FacetBody::new(
-                                        facets.points().iter().map(|p| *p * scale).collect(),
-                                        facets.triangles().to_vec(),
-                                    )
-                                    .map_err(|e| io(&e))?;
-                                    Part::from_part(
-                                        golf::part::from_facet_surface(scaled)
-                                            .map_err(|e| io(&e))?,
-                                    )
-                                };
-                                build()
-                            }
-                            _ => return Err(geometry.error("unsupported geometry")),
-                        };
-                        let mut part = built.map_err(|source| RobotError::Geometry {
-                            name: element.name.into(),
-                            source,
-                        })?;
-                        part.move_by(&geometry.origin()?).map_err(|source| {
-                            RobotError::Geometry {
-                                name: element.name.into(),
-                                source,
-                            }
-                        })?;
-                        Ok(part)
-                    })
-                    .collect::<Result<Vec<_>, RobotError>>()?;
+                let parts = element.parts(tag, &mut read_mesh, &mut materials)?;
+                if collisions {
+                    let visual = element.parts("visual", &mut read_mesh, &mut materials)?;
+                    if !visual.is_empty() {
+                        visuals.insert(element.name, visual);
+                    }
+                }
                 Ok((element.name, Some(parts)))
             })
             .collect::<Result<Vec<_>, RobotError>>()?;
@@ -440,6 +352,9 @@ impl Robot {
                 None
             };
         });
+        robot.links.iter_mut().for_each(|link| {
+            link.visuals = visuals.remove(link.name.as_str());
+        });
         Ok(robot)
     }
 }
@@ -618,6 +533,149 @@ struct Element<'a, 'input> {
 }
 
 impl<'a, 'input> Element<'a, 'input> {
+    fn parts(
+        &self,
+        tag: &str,
+        read_mesh: &mut impl FnMut(&str) -> std::io::Result<Vec<u8>>,
+        materials: &mut std::collections::BTreeMap<&'a str, roxmltree::Node<'a, 'input>>,
+    ) -> Result<Vec<Part>, RobotError> {
+        self.node
+            .children()
+            .filter(|n| n.has_tag_name(tag))
+            .map(|node| {
+                let geometry = Element {
+                    node,
+                    name: self.name,
+                };
+                let container = geometry
+                    .child("geometry")
+                    .ok_or_else(|| geometry.error("missing geometry"))?;
+                let mut shapes = container.children().filter(|c| c.is_element());
+                let shape = shapes
+                    .next()
+                    .ok_or_else(|| geometry.error("missing geometry"))?;
+                if shapes.next().is_some() {
+                    return Err(geometry.error("expected exactly one geometry shape"));
+                }
+                let shape_element = Element {
+                    node: shape,
+                    name: self.name,
+                };
+                let scalar = |attribute| -> Result<f64, RobotError> {
+                    let value = shape_element
+                        .numbers::<1>(shape.attribute(attribute))?
+                        .ok_or_else(|| geometry.error("missing primitive dimension"))?[0];
+                    if value <= 0. || !(value * MM_PER_METRE).is_finite() {
+                        return Err(
+                            geometry.error("primitive dimensions must be positive and finite")
+                        );
+                    }
+                    Ok(value * MM_PER_METRE)
+                };
+                let built = match shape.tag_name().name() {
+                    "box" => {
+                        let size = shape_element
+                            .numbers::<3>(shape.attribute("size"))?
+                            .ok_or_else(|| geometry.error("missing box size"))?;
+                        if size
+                            .iter()
+                            .any(|v| *v <= 0. || !(v * MM_PER_METRE).is_finite())
+                        {
+                            return Err(geometry.error("box size must be positive and finite"));
+                        }
+                        let [x, y, z] = size.map(|v| v * MM_PER_METRE);
+                        Part::cuboid(x, y, z, None)
+                    }
+                    "cylinder" => Part::cylinder(scalar("radius")?, scalar("length")?, None),
+                    "sphere" => Part::sphere(scalar("radius")?, None),
+                    "mesh" => {
+                        let filename = shape
+                            .attribute("filename")
+                            .ok_or_else(|| shape_element.error("missing mesh filename"))?;
+                        let scale = shape_element
+                            .numbers::<3>(shape.attribute("scale"))?
+                            .unwrap_or([1.; 3]);
+                        if scale.iter().any(|v| *v <= 0.) {
+                            return Err(shape_element.error("mesh scale must be positive"));
+                        }
+                        let bytes = read_mesh(filename).map_err(|source| RobotError::Io {
+                            name: format!("link {} mesh {filename}", self.name),
+                            source,
+                        })?;
+                        let build = || -> Result<Part, golf::modelling_api::ModelError> {
+                            let io = |e: &dyn std::fmt::Display| {
+                                ModelError::new(ErrorKind::Io, "robot STL", e.to_string())
+                            };
+                            let facets = golf::facets::read_stl(&bytes).map_err(|e| io(&e))?;
+                            let scale = Vector3::from_array(scale) * MM_PER_METRE;
+                            let scaled = golf::facets::FacetBody::new(
+                                facets.points().iter().map(|p| *p * scale).collect(),
+                                facets.triangles().to_vec(),
+                            )
+                            .map_err(|e| io(&e))?;
+                            Part::from_part(
+                                golf::part::from_facet_surface(scaled).map_err(|e| io(&e))?,
+                            )
+                        };
+                        build()
+                    }
+                    _ => return Err(geometry.error("unsupported geometry")),
+                };
+                let mut part = built.map_err(|source| RobotError::Geometry {
+                    name: self.name.into(),
+                    source,
+                })?;
+                part.move_by(&geometry.origin()?)
+                    .map_err(|source| RobotError::Geometry {
+                        name: self.name.into(),
+                        source,
+                    })?;
+                if let Some(material) = geometry.child("material") {
+                    let material = if let Some(name) = material.attribute("name") {
+                        if let Some(known) = materials.get(name) {
+                            *known
+                        } else if material
+                            .children()
+                            .any(|node| node.has_tag_name("color") || node.has_tag_name("texture"))
+                        {
+                            materials.insert(name, material);
+                            material
+                        } else {
+                            return Err(RobotError::UndefinedMaterial {
+                                link: self.name.into(),
+                                material: name.into(),
+                            });
+                        }
+                    } else {
+                        material
+                    };
+                    let colour = material.children().find(|node| node.has_tag_name("color"));
+                    if let Some(colour) = colour {
+                        let rgba = geometry
+                            .numbers::<4>(colour.attribute("rgba"))?
+                            .ok_or_else(|| geometry.error("missing material rgba"))?;
+                        if rgba.iter().any(|v| !(0. ..=1.).contains(v)) {
+                            return Err(
+                                geometry.error("material rgba must be between zero and one")
+                            );
+                        }
+                        let [red, green, blue, alpha] = rgba.map(|v| v as f32);
+                        part.set_colour(Some(golf::part::Colour {
+                            red,
+                            green,
+                            blue,
+                            alpha: Some(alpha),
+                        }))
+                        .map_err(|source| RobotError::Geometry {
+                            name: self.name.into(),
+                            source,
+                        })?;
+                    }
+                }
+                Ok(part)
+            })
+            .collect()
+    }
     fn new(node: roxmltree::Node<'a, 'input>) -> Result<Self, RobotError> {
         let name = node
             .attribute("name")
@@ -664,6 +722,95 @@ impl<'a, 'input> Element<'a, 'input> {
 #[cfg(test)]
 mod singleton_tests {
     use super::*;
+
+    #[test]
+    fn inline_materials_are_shared_in_document_order() {
+        let definition = "<visual><geometry><box size='0.01 0.01 0.01'/></geometry>
+            <material name='red'><color rgba='1 0 0 0.5'/></material></visual>";
+        let reference = "<visual><geometry><box size='0.01 0.01 0.01'/></geometry>
+            <material name='red'/></visual>";
+        // Link names and the joint tree deliberately differ from document order.
+        let xml = format!(
+            "<robot name='r'><link name='z'>{definition}{reference}</link>
+            <link name='a'>{reference}</link>
+            <joint name='fixed' type='fixed'><parent link='a'/><child link='z'/></joint>
+            </robot>"
+        );
+        let robot = Robot::from_urdf(&xml, |_| panic!("no meshes")).expect("shared material");
+        let colours = robot
+            .links()
+            .iter()
+            .flat_map(|link| link.visual_parts().iter().map(Part::colour))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            colours,
+            vec![
+                Some(golf::part::Colour {
+                    red: 1.,
+                    green: 0.,
+                    blue: 0.,
+                    alpha: Some(0.5),
+                });
+                3
+            ]
+        );
+    }
+
+    #[test]
+    fn registered_materials_take_precedence_over_inline_redefinitions() {
+        let red = "<material name='paint'><color rgba='1 0 0 0.5'/></material>";
+        let blue = "<material name='paint'><color rgba='0 0 1 1'/></material>";
+        for root_material in [false, true] {
+            let first = if root_material {
+                "".into()
+            } else {
+                format!("<visual><geometry><box size='0.01 0.01 0.01'/></geometry>{red}</visual>")
+            };
+            let root = if root_material { red } else { "" };
+            let xml = format!(
+                "<robot name='r'><link name='body'>{first}
+                <visual><geometry><box size='0.01 0.01 0.01'/></geometry>{blue}</visual>
+                </link>{root}</robot>"
+            );
+            let robot = Robot::from_urdf(&xml, |_| panic!("no meshes")).expect("known material");
+            let parts = robot.links()[0].visual_parts();
+            assert_eq!(parts.len(), if root_material { 1 } else { 2 });
+            parts.iter().for_each(|part| {
+                assert_eq!(
+                    part.colour(),
+                    Some(golf::part::Colour {
+                        red: 1.,
+                        green: 0.,
+                        blue: 0.,
+                        alpha: Some(0.5),
+                    })
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn undefined_and_forward_material_references_name_link_and_material() {
+        for later in [
+            "",
+            "<visual><geometry><box size='0.01 0.01 0.01'/></geometry>
+            <material name='missing'><color rgba='1 0 0 0.5'/></material></visual>",
+        ] {
+            let xml = format!(
+                "<robot name='r'><link name='body'>
+                <visual><geometry><box size='0.01 0.01 0.01'/></geometry>
+                <material name='missing'/></visual>{later}</link></robot>"
+            );
+            let error = Robot::from_urdf(&xml, |_| panic!("no meshes"))
+                .err()
+                .expect("undefined material");
+            assert_eq!(error.to_string(), "link body: material missing undefined");
+            assert!(
+                matches!(error, RobotError::UndefinedMaterial { link, material }
+                if link == "body" && material == "missing")
+            );
+        }
+    }
 
     #[test]
     fn duplicate_geometry_is_rejected_by_link_name() {
@@ -724,7 +871,7 @@ mod tests {
                 <collision><origin xyz='0 3 0'/><geometry><sphere radius='0.02'/></geometry></collision>
                 </link></robot>");
             let robot = Robot::from_urdf(&xml, |name| {
-                assert_eq!(name, "tiny");
+                assert!(matches!(name, "tiny" | "unused"));
                 Ok(TRIANGLE.to_vec())
             })
             .expect("all supported geometry imports");

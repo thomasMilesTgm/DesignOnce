@@ -441,3 +441,80 @@ fn supplied_rates_scale_a_prismatic_chain_and_reject_invalid_inputs() -> TestRes
     }
     Ok(())
 }
+
+#[test]
+fn visuals_preserve_collision_query_bits_and_materials() -> TestResult {
+    let collision = "<collision><geometry><box size='0.01 0.02 0.03'/></geometry></collision>";
+    let xml = |visual: &str| {
+        format!(
+            "<robot name='r'><material name='red'><color rgba='1 0 0 0.5'/></material><link name='base'>{collision}{visual}</link></robot>"
+        )
+    };
+    let plain = Robot::from_urdf(&xml(""), |_| panic!("no meshes"))?;
+    let shown = Robot::from_urdf(
+        &xml(
+            "<visual><origin xyz='10 20 30'/><geometry><sphere radius='1'/></geometry><material name='red'/></visual>",
+        ),
+        |_| panic!("no meshes"),
+    )?;
+    let visual = &shown.links()[0].visual_parts()[0];
+    assert_eq!(
+        visual.colour(),
+        Some(golf::part::Colour {
+            red: 1.,
+            green: 0.,
+            blue: 0.,
+            alpha: Some(0.5)
+        })
+    );
+    assert_eq!(
+        visual.bounding_box()?.max,
+        Vector3::new(11000., 21000., 31000.)
+    );
+    assert_eq!(plain.links()[0].visual_parts().len(), 1);
+    let speeds = |r: &Robot| {
+        r.speed_bounds(BaseSpeed {
+            translation_mm_s: 1.,
+            rotation_degrees_s: 10.,
+        })
+        .map(|v| v.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    assert_eq!(speeds(&plain)?, speeds(&shown)?);
+    let a = plain.state(&[], Location::IDENTITY)?;
+    let b = shown.state(&[], Location::IDENTITY)?;
+    let other = plain.state(&[], Location::translation(100., 0., 0.)?)?;
+    let ca = a.clearance(&[2.], &other, &[3.])?.expect("geometry");
+    let cb = b.clearance(&[2.], &other, &[3.])?.expect("geometry");
+    assert_eq!(ca.distance_mm.to_bits(), cb.distance_mm.to_bits());
+    assert_eq!(
+        (ca.first_link, ca.second_link),
+        (cb.first_link, cb.second_link)
+    );
+    let mut da = [0.];
+    let mut db = [0.];
+    a.displacement_bounds(&other, &mut da)?;
+    let moved = shown.state(&[], Location::translation(100., 0., 0.)?)?;
+    b.displacement_bounds(&moved, &mut db)?;
+    assert_eq!(da.map(f64::to_bits), db.map(f64::to_bits));
+    let enclosure = |state: &golf_simulation::physics::robot::RobotState<'_>| -> Result<Vec<_>, _> {
+        state.enclosures().map(|items| {
+            items
+                .map(|e| {
+                    (
+                        e.link,
+                        e.segment_mm.map(|p| p.map(f64::to_bits)),
+                        e.radius_mm.to_bits(),
+                    )
+                })
+                .collect()
+        })
+    };
+    assert_eq!(enclosure(&a)?, enclosure(&b)?);
+    for shape in ["<cone/>", "<sphere radius='-1'/>"] {
+        let bad = xml(&format!("<visual><geometry>{shape}</geometry></visual>"));
+        assert!(
+            matches!(Robot::from_urdf(&bad, |_| panic!("no meshes")), Err(golf_simulation::physics::robot::RobotError::Invalid { name, .. }) if name == "base")
+        );
+    }
+    Ok(())
+}

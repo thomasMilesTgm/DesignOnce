@@ -40,8 +40,12 @@ slider blocked by a stop, explicit contact permissions, and invalid inputs.
 
 - `physics::robot::Robot` assembles parts in a tree by adding each child after its parent. Link and
   joint names are unique. Fixed and mimic joints consume no position input.
-- URDF import includes every collision element of a link; visual elements are used only when there
-  are no collision elements. Boxes, cylinders and spheres become golf primitives at their origins;
+- URDF import keeps visual and collision geometry separately. Queries use collision geometry, or
+  visuals only when collisions are absent. Display uses visuals, or collisions when visuals are absent.
+  Inline and named material colours are retained, including opacity. Root materials are available
+  first; inline definitions are shared by later visuals in document order, with existing names
+  taking precedence. Undefined material references return the link and material names. Boxes, cylinders and spheres
+  become golf primitives at their origins;
   meshes use golf's STL reader. Unsupported or malformed elements return named errors. Mesh
   coordinates and origins use URDF metres, converted to mm; joint angles and angular rates convert
   from radians to degrees. A custom resolver handles URIs.

@@ -41,7 +41,8 @@ Python API and system recordings.
 ## Robots without dynamics
 
 `golf_simulation::physics::robot` builds trees of golf parts with fixed, revolute, and prismatic
-joints, or imports URDF collision geometry. `RobotState` reuses storage for forward kinematics,
+joints, or imports URDF visual and collision geometry. Display geometry keeps material colours;
+queries continue to use collision geometry first. `RobotState` reuses storage for forward kinematics,
 conservative clearance with per-link growth, and containment certificates between two poses.
 `Robot::speed_bounds_with(base, rates)` accepts enforced independent joint rate limits in
 state-position order, in degrees/s or mm/s. Rates must be finite and nonnegative, with one entry

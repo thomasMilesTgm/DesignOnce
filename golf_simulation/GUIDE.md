@@ -310,8 +310,10 @@ origin. A failed update invalidates that state until a successful update.
 
 `Robot::load_urdf(path)` resolves relative mesh filenames against the URDF directory.
 `Robot::from_urdf(xml, read_mesh)` accepts a resolver returning STL bytes, including for package
-URIs. Every collision element is imported. Visual elements are used only when a link has no
-collision elements. Duplicate geometry or origin elements within either container, and duplicate
+URIs. Every collision and visual element is imported. Queries use collisions, falling back to
+visuals only when collisions are absent. `RobotLink::visual_parts()` supplies display geometry,
+falling back to collisions when visuals are absent. Visuals retain inline or named material RGBA colours.
+Duplicate geometry or origin elements within either container, and duplicate
 mimic, parent, child, origin, axis or limit elements within a joint, return named errors.
 Boxes, cylinders and spheres become golf solids at their specified origins; unsupported or malformed
 geometry returns an error naming the link. STL files use URDF metres, converted to mm with their positive three-axis scale and origin. Golf's STL reader and
