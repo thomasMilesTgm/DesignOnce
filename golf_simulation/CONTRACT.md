@@ -105,3 +105,5 @@ positive subnormal rates. Callers must enforce the rates used to construct their
   as `RobotState`, and packed column-major `[f64; 16]` world matrices in link order, in millimetres.
   Updates and accessors allocate nothing, including failures. A different robot link count is
   rejected. Both placement accessors reject a failed state until a successful update.
+- The physics crate builds for `wasm32-unknown-unknown`. In-memory URDF import and owned placement
+  updates run without filesystem access; the caller supplies mesh bytes through its resolver.

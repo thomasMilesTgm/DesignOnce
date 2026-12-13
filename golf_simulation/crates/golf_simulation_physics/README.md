@@ -45,3 +45,9 @@ reusable kinematic states, point speed bounds, conservative clearance with per-l
 displacement bounds for containment checks. These operations use no dynamics world. State updates
 and queries allocate no memory after setup, including failures. The public API uses mm, degrees, and
 seconds.
+
+For browser builds, `Robot::from_urdf` accepts mesh bytes from a caller-supplied resolver.
+`Robot::export_transfer` exports one named CAD part per link, with visual or collision geometry.
+`OwnedRobotState` stores reusable world placements without borrowing the robot and exposes packed
+column-major matrices in millimetres. See the [robot guide](../../GUIDE.md#checking-the-browser-build)
+for the wasm build and runtime check.

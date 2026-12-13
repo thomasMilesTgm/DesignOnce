@@ -473,3 +473,21 @@ from JavaScript after each successful update, observing the wrapper's memory-lif
 Successful and failed updates allocate nothing. After any failed update, both accessors return
 an error until a successful update. The borrowed `RobotState` retains its query API and uses the
 same pose calculation.
+
+### Checking the browser build
+
+The in-memory URDF importer and owned placements build for `wasm32-unknown-unknown`:
+
+```sh
+cargo build -p golf_simulation_physics --target wasm32-unknown-unknown --release
+python3 golf_simulation/wasm/check.py /tmp/golf-robot-wasm
+```
+
+The second command requires Node and builds a minimal C-ABI module exposing `from_urdf` and
+`placements`. It imports primitive and mesh geometry from memory, checks column-major millimetre
+placements, and checks a failed update. It reports the module size and, when `wasm-opt` is on PATH,
+optimizes with `-Oz --all-features` and runs both modules. Use `--wasm-opt /path/to/wasm-opt` to
+select an installed optimizer. The probe is a build check, not a JavaScript wrapper API.
+
+`from_urdf` performs no filesystem access: the resolver supplies mesh bytes. `load_urdf` is the
+filesystem convenience method and should not be used in a browser.

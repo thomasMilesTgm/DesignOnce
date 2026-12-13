@@ -490,6 +490,18 @@ pub struct RobotState<'a> {
 
 /// Reusable pose storage with no borrow of a robot. Updates allocate no memory, including failures.
 /// A failed update invalidates both placement accessors until the next successful update.
+///
+/// # Examples
+///
+/// ```
+/// use golf::modelling_api::Location;
+/// use golf_simulation_physics::robot::Robot;
+/// let robot = Robot::new("base", vec![])?;
+/// let mut pose = robot.owned_state(&[], Location::IDENTITY)?;
+/// pose.update(&robot, &[], Location::translation(10., 0., 0.)?)?;
+/// assert_eq!(pose.packed_placements()?[0][12], 10.);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct OwnedRobotState {
     placements: Vec<Location>,
     joint_positions: Vec<f64>,

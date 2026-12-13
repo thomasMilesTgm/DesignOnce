@@ -569,6 +569,38 @@ fn check_assembly(robot: &Robot) -> TestResult {
         for (part, link) in restored.model.parts.iter().zip(robot.links()) {
             assert_eq!(part.name(), Some(link.name()));
         }
+        let zero = robot.state(&vec![0.; robot.joint_count()], Location::IDENTITY)?;
+        let mut world = vec![Location::IDENTITY; robot.links().len()];
+        for (index, link) in robot.links().iter().enumerate() {
+            let siblings = link
+                .parent()
+                .map_or(&restored.model.layout.roots, |parent| {
+                    &restored.model.layout.assemblies[parent].children
+                });
+            let occurrence = siblings
+                .iter()
+                .find(|p| p.target == Definition::Assembly(index))
+                .expect("one assembly occurrence per link");
+            let local = Location::from(occurrence.location.to_kernel()?);
+            world[index] = match link.parent() {
+                Some(parent) => (world[parent] * local)?,
+                None => local,
+            };
+            // Allow rounding from inverse, relative and world composition along the tree.
+            let rounding = golf::spaces::rounding::over(
+                4 * robot.links().len(),
+                golf::spaces::rounding::size_of([
+                    world[index].position(),
+                    zero.placements()?[index].position(),
+                ]) + 1.,
+            );
+            for point in [Vector3::ZERO, Vector3::X, Vector3::Y, Vector3::Z] {
+                assert!(
+                    (world[index].point(point) - zero.placements()?[index].point(point)).length()
+                        <= rounding
+                );
+            }
+        }
         eprintln!(
             "{geometry:?}: {} link occurrences round-tripped, {} transfer bytes",
             model.parts.len(),
@@ -594,6 +626,23 @@ fn link_parts_keep_overlapping_solids_and_meshes_and_empty_frames() -> TestResul
     let visual = robot.links()[0].display_part(RobotGeometry::Visual)?;
     assert_eq!(visual.part().bodies().count(), 2);
     assert_eq!(visual.part().sheets().count(), 2);
+    let colours = visual
+        .part()
+        .bodies()
+        .map(|(_, body)| body.colour)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        colours,
+        vec![
+            Some(golf::part::Colour {
+                red: 1.,
+                green: 0.,
+                blue: 0.,
+                alpha: Some(1.)
+            }),
+            None
+        ]
+    );
     let collision = robot.links()[0].display_part(RobotGeometry::Collision)?;
     assert_eq!(collision.part().bodies().count(), 2);
     assert_eq!(collision.part().sheets().count(), 0);
