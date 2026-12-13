@@ -442,3 +442,20 @@ state-position order, in degrees/s or mm/s. Rates must be finite and nonnegative
 per independent joint; invalid inputs return named errors. Mimic joints follow their targets.
 `speed_bounds` uses the imported joint limits. Both methods round bounds outward, including
 positive subnormal rates. Callers must enforce the rates used to construct their bounds.
+
+### Exporting a robot for display
+
+`RobotLink::display_part(RobotGeometry::Visual)` makes one named golf part in the link frame.
+`RobotGeometry::Collision` selects the geometry used by queries. Multiple bodies and sheets,
+including overlaps, remain separate within that part; no Boolean union is performed.
+
+`Robot::assembly(geometry)` returns an `AssemblyModel` at zero independent joint positions,
+including mimic offsets. It returns a query error if that pose violates joint limits. Part
+indices follow `Robot::links()`. Each link has an assembly definition containing one named part
+occurrence and its child link assemblies; frame-only links retain an empty named part.
+
+Call `robot.export_transfer(RobotGeometry::Visual, chord_mm, angle_degrees)` once for the CAD
+view. Load the transfer as an assembly, then move link occurrences with world placements in link
+order. Child assemblies use local transforms in the file; world placements must be applied as
+world transforms, or converted to parent-local transforms by the viewer. Export collision geometry
+separately for an overlay; `RobotState::enclosures()` supplies the query capsules.

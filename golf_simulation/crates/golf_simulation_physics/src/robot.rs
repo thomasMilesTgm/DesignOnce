@@ -3,7 +3,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0 */
 
 //! Kinematic trees of CAD parts, with conservative motion and separation queries.
 
+mod display;
 mod urdf;
+
+pub use display::RobotGeometry;
 
 /// One complete turn in degrees.
 const DEGREES_PER_TURN: f64 = 360.;

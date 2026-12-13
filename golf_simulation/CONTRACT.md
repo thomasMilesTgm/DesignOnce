@@ -94,3 +94,10 @@ state-position order, in degrees/s or mm/s. Rates must be finite and nonnegative
 per independent joint; invalid inputs return named errors. Mimic joints follow their targets.
 `speed_bounds` uses the imported joint limits. Both methods round bounds outward, including
 positive subnormal rates. Callers must enforce the rates used to construct their bounds.
+
+- Display packaging creates one named part per link, retaining overlapping bodies and sheets
+  without a Boolean union. Empty links retain an empty named part.
+- Assembly transfer export retains link names and the kinematic hierarchy, with one part occurrence
+  per link. Part indices follow link order. The pose has zero independent joint positions and mimic
+  offsets; invalid zero positions return an error. Chord and angle tolerances are caller parameters,
+  in millimetres and degrees. Visual and collision assemblies are independently selectable.

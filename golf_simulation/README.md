@@ -54,5 +54,9 @@ positive subnormal rates. Callers must enforce the rates used to construct their
 queries, including failures, do not allocate; model construction and URDF import are setup
 operations.
 
+`Robot::export_transfer` exports visual or collision geometry as a CAD assembly, with one named
+part per link. Export once, then update link occurrences from world placements. Overlapping
+visuals remain separate bodies within one part.
+
 See [the robot guide](GUIDE.md#kinematic-robots) for units, input ordering, guarantees, and external
 model benchmarks. `RobotState::enclosures` exposes read-only clearance capsules for display.

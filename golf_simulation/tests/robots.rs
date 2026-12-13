@@ -106,6 +106,14 @@ fn external_robot_models_import_and_certify_mesh_motion() -> TestResult {
     ] {
         let robot = Robot::load_urdf(&std::path::PathBuf::from(&root).join(relative))?;
         assert_eq!(robot.links().len(), count);
+        assert!(
+            robot
+                .links()
+                .iter()
+                .any(|link| !link.visual_parts().is_empty())
+        );
+        assert!(robot.links().iter().any(|link| !link.parts().is_empty()));
+        check_assembly(&robot)?;
         let mut q = vec![0.; robot.joint_count()];
         robot.links().iter().for_each(|link| {
             if let (Some(i), Some(joint)) = (link.position_index(), link.joint()) {
@@ -516,5 +524,69 @@ fn visuals_preserve_collision_query_bits_and_materials() -> TestResult {
             matches!(Robot::from_urdf(&bad, |_| panic!("no meshes")), Err(golf_simulation::physics::robot::RobotError::Invalid { name, .. }) if name == "base")
         );
     }
+    Ok(())
+}
+
+fn check_assembly(robot: &Robot) -> TestResult {
+    use golf::modelling_api::AssemblyTransferImport;
+    use golf::transfer::Definition;
+    use golf_simulation::physics::robot::RobotGeometry;
+    for geometry in [RobotGeometry::Visual, RobotGeometry::Collision] {
+        let model = robot.assembly(geometry)?;
+        assert_eq!(model.parts.len(), robot.links().len());
+        assert_eq!(model.layout.assemblies.len(), robot.links().len());
+        for (index, link) in robot.links().iter().enumerate() {
+            assert_eq!(model.parts[index].name(), Some(link.name()));
+            let occurrence = &model.layout.assemblies[index].children[0];
+            assert_eq!(occurrence.target, Definition::Part(index));
+            assert_eq!(occurrence.name.as_deref(), Some(link.name()));
+            if let Some(parent) = link.parent() {
+                assert_eq!(
+                    model.layout.assemblies[parent]
+                        .children
+                        .iter()
+                        .filter(|p| p.target == Definition::Assembly(index))
+                        .count(),
+                    1
+                );
+            }
+        }
+        let bytes = robot.export_transfer(geometry, 0.5, 15.)?;
+        let restored = AssemblyTransferImport::read(&bytes)?;
+        assert!(restored.warnings.is_empty(), "{:?}", restored.warnings);
+        assert_eq!(restored.model.layout, model.layout);
+        assert_eq!(restored.model.parts.len(), robot.links().len());
+        for (part, link) in restored.model.parts.iter().zip(robot.links()) {
+            assert_eq!(part.name(), Some(link.name()));
+        }
+        eprintln!(
+            "{geometry:?}: {} link occurrences round-tripped, {} transfer bytes",
+            model.parts.len(),
+            bytes.len()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn link_parts_keep_overlapping_solids_and_meshes_and_empty_frames() -> TestResult {
+    use golf_simulation::physics::robot::RobotGeometry;
+    let xml = "<robot name='r'><link name='body'>
+        <visual><geometry><box size='0.002 0.002 0.002'/></geometry><material><color rgba='1 0 0 1'/></material></visual>
+        <visual><geometry><box size='0.002 0.002 0.002'/></geometry></visual>
+        <visual><geometry><mesh filename='triangle'/></geometry></visual>
+        <visual><geometry><mesh filename='triangle'/></geometry></visual>
+        <collision><geometry><box size='0.001 0.001 0.001'/></geometry></collision>
+        <collision><geometry><box size='0.001 0.001 0.001'/></geometry></collision>
+        </link><link name='frame'/><joint name='mount' type='fixed'><parent link='body'/><child link='frame'/><origin xyz='0.01 0 0'/></joint></robot>";
+    let stl = b"solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0.001 0 0\nvertex 0 0.001 0\nendloop\nendfacet\nendsolid t\n";
+    let robot = Robot::from_urdf(xml, |_| Ok(stl.to_vec()))?;
+    let visual = robot.links()[0].display_part(RobotGeometry::Visual)?;
+    assert_eq!(visual.part().bodies().count(), 2);
+    assert_eq!(visual.part().sheets().count(), 2);
+    let collision = robot.links()[0].display_part(RobotGeometry::Collision)?;
+    assert_eq!(collision.part().bodies().count(), 2);
+    assert_eq!(collision.part().sheets().count(), 0);
+    check_assembly(&robot)?;
     Ok(())
 }
