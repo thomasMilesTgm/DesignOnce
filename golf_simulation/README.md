@@ -56,7 +56,8 @@ operations.
 
 `Robot::export_transfer` exports visual or collision geometry as a CAD assembly, with one named
 part per link. Export once, then update link occurrences from world placements. Overlapping
-visuals remain separate bodies within one part.
+visuals remain separate bodies within one part. `OwnedRobotState` owns reusable pose storage
+without borrowing the robot, and exposes packed column-major world matrices in millimetres.
 
 See [the robot guide](GUIDE.md#kinematic-robots) for units, input ordering, guarantees, and external
 model benchmarks. `RobotState::enclosures` exposes read-only clearance capsules for display.

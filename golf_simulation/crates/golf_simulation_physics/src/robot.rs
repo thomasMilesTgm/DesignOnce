@@ -485,6 +485,12 @@ mod tests {
 /// A failed update invalidates the state until the next successful update.
 pub struct RobotState<'a> {
     robot: &'a Robot,
+    pose: OwnedRobotState,
+}
+
+/// Reusable pose storage with no borrow of a robot. Updates allocate no memory, including failures.
+/// A failed update invalidates both placement accessors until the next successful update.
+pub struct OwnedRobotState {
     placements: Vec<Location>,
     joint_positions: Vec<f64>,
     joint_rounding: Vec<f64>,
@@ -492,6 +498,7 @@ pub struct RobotState<'a> {
     valid: bool,
     rounding_size_mm: f64,
     position_rounding_mm: f64,
+    matrices: Vec<[f64; 16]>,
 }
 
 impl Robot {
@@ -500,39 +507,86 @@ impl Robot {
     /// # Errors
     /// The errors of [`RobotState::update`].
     pub fn state(&self, positions: &[f64], base: Location) -> Result<RobotState<'_>, RobotError> {
-        let mut state = RobotState {
+        Ok(RobotState {
             robot: self,
+            pose: self.owned_state(positions, base)?,
+        })
+    }
+
+    /// Allocates independent pose storage, initialized with positions in degrees or millimetres.
+    /// The returned state does not borrow this robot.
+    ///
+    /// # Errors
+    /// The errors of [`OwnedRobotState::update`].
+    pub fn owned_state(
+        &self,
+        positions: &[f64],
+        base: Location,
+    ) -> Result<OwnedRobotState, RobotError> {
+        let mut state = OwnedRobotState {
             placements: vec![Location::IDENTITY; self.links.len()],
             joint_positions: vec![0.; self.links.len()],
             joint_rounding: vec![0.; self.links.len()],
             segments: vec![[Vector3::ZERO; 2]; self.links.len()],
+            matrices: vec![[0.; 16]; self.links.len()],
             valid: false,
             rounding_size_mm: 0.,
             position_rounding_mm: 0.,
         };
-        state.update(positions, base)?;
+        state.update(self, positions, base)?;
         Ok(state)
     }
 }
 
 impl RobotState<'_> {
     /// Replaces all link placements without allocating.
-    /// Positions follow [`RobotLink::position_index`], in degrees or millimetres.
+    /// Positions use independent joint order, in degrees or millimetres.
     ///
     /// # Errors
     /// [`RobotQueryError`] for a wrong count, positions outside limits, or coordinate overflow.
     pub fn update(&mut self, positions: &[f64], base: Location) -> Result<(), RobotQueryError> {
+        self.pose.update(self.robot, positions, base)
+    }
+
+    /// World placements in link order, in millimetres.
+    ///
+    /// # Errors
+    /// [`RobotQueryError`] after an unsuccessful update.
+    pub fn placements(&self) -> Result<&[Location], RobotQueryError> {
+        self.pose.placements()
+    }
+}
+
+impl OwnedRobotState {
+    /// Replaces all link placements without allocating; the robot must have the original link count.
+    /// Positions follow [`RobotLink::position_index`], in degrees or millimetres.
+    ///
+    /// # Errors
+    /// [`RobotQueryError`] for a wrong count, positions outside limits, or coordinate overflow.
+    pub fn update(
+        &mut self,
+        robot: &Robot,
+        positions: &[f64],
+        base: Location,
+    ) -> Result<(), RobotQueryError> {
         use golf::spaces::Isometry3;
         use golf::spaces::Rotation3;
         self.valid = false;
-        if positions.len() != self.robot.joint_count {
+        if self.placements.len() != robot.links.len() {
+            return Err(RobotQueryError {
+                robot: 0,
+                link: None,
+                reason: "pose storage has a different link count",
+            });
+        }
+        if positions.len() != robot.joint_count {
             return Err(RobotQueryError {
                 robot: 0,
                 link: None,
                 reason: "expected one position per independent joint",
             });
         }
-        self.robot
+        robot
             .links
             .iter()
             .zip(&mut self.joint_positions)
@@ -540,11 +594,11 @@ impl RobotState<'_> {
                 *value = link.position_index.map_or(0., |i| positions[i]);
             });
         self.joint_rounding.fill(0.);
-        for &index in &self.robot.mimic_order {
-            if let Some(mimic) = self.robot.links[index].mimic {
+        for &index in &robot.mimic_order {
+            if let Some(mimic) = robot.links[index].mimic {
                 let target = self.joint_positions[mimic.target];
                 let target_error = self.joint_rounding[mimic.target];
-                let [multiplier_error, offset_error] = self.robot.links[index].mimic_rounding;
+                let [multiplier_error, offset_error] = robot.links[index].mimic_rounding;
                 // FMA rounds once, including when the product and offset cancel.
                 let position = mimic.multiplier.mul_add(target, mimic.offset);
                 let target_term = if target_error == 0. || mimic.multiplier == 0. {
@@ -577,7 +631,7 @@ impl RobotState<'_> {
         let mut rounding_size_mm = base.position().abs().max_element();
         let mut translation_error = 0.;
         let mut angle_error = 0.;
-        for (index, link) in self.robot.links.iter().enumerate() {
+        for (index, link) in robot.links.iter().enumerate() {
             rounding_size_mm += link.reach_mm();
             let placement = match (&link.joint, link.parent) {
                 (Some(joint), Some(parent)) => {
@@ -662,7 +716,7 @@ impl RobotState<'_> {
         let angular_travel = (angle_error.to_radians().next_up() * rounding_size_mm).next_up();
         let position_error = (translation_error + angular_travel).next_up();
         self.position_rounding_mm =
-            (position_error + rounding::over(self.robot.links.len(), position_error)).next_up();
+            (position_error + rounding::over(robot.links.len(), position_error)).next_up();
         if !self.position_rounding_mm.is_finite() {
             return Err(RobotQueryError {
                 robot: 0,
@@ -671,6 +725,18 @@ impl RobotState<'_> {
             });
         }
         self.rounding_size_mm = rounding_size_mm;
+        self.placements
+            .iter()
+            .zip(&mut self.matrices)
+            .for_each(|(location, matrix)| {
+                let x = location.vector(Vector3::X);
+                let y = location.vector(Vector3::Y);
+                let z = location.vector(Vector3::Z);
+                let p = location.position();
+                *matrix = [
+                    x.x, x.y, x.z, 0., y.x, y.y, y.z, 0., z.x, z.y, z.z, 0., p.x, p.y, p.z, 1.,
+                ];
+            });
         self.valid = true;
         Ok(())
     }
@@ -689,6 +755,15 @@ impl RobotState<'_> {
             });
         }
         Ok(&self.placements)
+    }
+    /// Packed column-major world matrices in link order, with translations in millimetres.
+    /// The returned storage remains allocated across updates.
+    ///
+    /// # Errors
+    /// [`RobotQueryError`] after an unsuccessful update.
+    pub fn packed_placements(&self) -> Result<&[[f64; 16]], RobotQueryError> {
+        self.placements()?;
+        Ok(&self.matrices)
     }
 }
 
@@ -1023,7 +1098,8 @@ mod speed_tests {
             .expect("pose");
         robot.links.iter().enumerate().for_each(|(i, link)| {
             link.vertices.iter().for_each(|p| {
-                let movement = (a.placements[i].point(*p) - b.placements[i].point(*p)).length();
+                let movement =
+                    (a.pose.placements[i].point(*p) - b.pose.placements[i].point(*p)).length();
                 assert!(movement <= speed[i] * STEP);
             });
         });
@@ -1095,7 +1171,7 @@ impl RobotState<'_> {
             .filter_map(|(link, model)| {
                 model.capsule.as_ref().map(|capsule| RobotEnclosure {
                     link,
-                    segment_mm: self.segments[link].map(|point| point.to_array()),
+                    segment_mm: self.pose.segments[link].map(|point| point.to_array()),
                     radius_mm: capsule.radius,
                 })
             }))
@@ -1162,16 +1238,16 @@ impl RobotState<'_> {
                 let Some(b) = &b.capsule else {
                     continue;
                 };
-                let first = self.segments[i];
-                let second = other.segments[j];
+                let first = self.pose.segments[i];
+                let second = other.pose.segments[j];
                 let origin = first[0];
                 let (_, _, distance) = golf::spaces::segments_nearest(
                     &first.map(|p| p - origin),
                     &second.map(|p| p - origin),
                 );
                 let size = rounding::size_of(first.into_iter().chain(second))
-                    + self.rounding_size_mm
-                    + other.rounding_size_mm
+                    + self.pose.rounding_size_mm
+                    + other.pose.rounding_size_mm
                     + a.radius
                     + b.radius
                     + growth_mm[i]
@@ -1185,8 +1261,8 @@ impl RobotState<'_> {
                     - other_growth_mm[j]
                     - allowance)
                     .next_down();
-                let bound = ((bound - self.position_rounding_mm).next_down()
-                    - other.position_rounding_mm)
+                let bound = ((bound - self.pose.position_rounding_mm).next_down()
+                    - other.pose.position_rounding_mm)
                     .next_down();
                 if !bound.is_finite() {
                     return Err(RobotQueryError {
@@ -1397,8 +1473,8 @@ impl RobotState<'_> {
             });
         }
         for (index, (link, result)) in self.robot.links.iter().zip(output_mm).enumerate() {
-            let a = self.placements[index];
-            let b = other.placements[index];
+            let a = self.pose.placements[index];
+            let b = other.pose.placements[index];
             if std::ptr::eq(self, other) || link.vertices.is_empty() {
                 *result = 0.;
                 continue;
@@ -1409,13 +1485,13 @@ impl RobotState<'_> {
                 .iter()
                 .map(|p| (translation + b.vector(*p) - a.vector(*p)).length())
                 .fold(0., f64::max);
-            let size = self.rounding_size_mm + other.rounding_size_mm + link.reach_mm();
+            let size = self.pose.rounding_size_mm + other.pose.rounding_size_mm + link.reach_mm();
             *result = (maximum
                 + 2. * link.geometry_rounding_mm
                 + rounding::over(self.robot.links.len(), size))
             .next_up();
-            *result = ((*result + self.position_rounding_mm).next_up()
-                + other.position_rounding_mm)
+            *result = ((*result + self.pose.position_rounding_mm).next_up()
+                + other.pose.position_rounding_mm)
                 .next_up();
             if !result.is_finite() {
                 return Err(RobotQueryError {
@@ -1460,7 +1536,7 @@ mod containment_tests {
             for y in [-2., 0., 2.] {
                 for z in [-1., 0., 1.] {
                     let point = Vector3::new(x, y, z);
-                    assert!((b.placements[0].point(point) - point).length() <= output[0]);
+                    assert!((b.pose.placements[0].point(point) - point).length() <= output[0]);
                 }
             }
         }
@@ -1513,7 +1589,7 @@ mod rounding_tests {
             .expect("pose");
         let mut displacement = [0.; 3];
         a.displacement_bounds(&b, &mut displacement).expect("bound");
-        assert_eq!(a.placements[2], b.placements[2]);
+        assert_eq!(a.pose.placements[2], b.pose.placements[2]);
         assert!(displacement[2] >= 1e-8);
         assert!((displacement[2] - 1e-8).abs() <= rounding::over(8, 2e9));
     }
@@ -1674,7 +1750,7 @@ mod certificate_tests {
         let zero = robot
             .state(&[1.], Location::IDENTITY)
             .expect("cancellation");
-        assert!(zero.joint_rounding[5] >= robot.links[2].mimic_rounding[1] * 1e16);
+        assert!(zero.pose.joint_rounding[5] >= robot.links[2].mimic_rounding[1] * 1e16);
         let obstacle = Robot::new(
             "obstacle",
             vec![Part::cuboid(1., 1., 1., None).expect("cube")],
@@ -1724,7 +1800,8 @@ mod certificate_tests {
             assert!(displacement[1] >= exact, "{} < {exact}", displacement[1]);
             assert!((displacement[1] - exact).abs() <= rounding::over(128, 20.));
             let point = Vector3::new(10., 1., 1.);
-            let motion = (a.placements[1].point(point) - b.placements[1].point(point)).length();
+            let motion =
+                (a.pose.placements[1].point(point) - b.pose.placements[1].point(point)).length();
             assert!(motion / delta <= speed[1]);
         }
         for angle in [-f64::MAX, f64::MAX, -360000000000000000.] {
@@ -1734,8 +1811,8 @@ mod certificate_tests {
             let b = robot
                 .state(&[angle % DEGREES_PER_TURN], Location::IDENTITY)
                 .expect("phase");
-            assert_eq!(a.placements, b.placements);
-            assert_eq!(a.joint_positions[1], angle);
+            assert_eq!(a.pose.placements, b.pose.placements);
+            assert_eq!(a.pose.joint_positions[1], angle);
         }
     }
 
@@ -1787,8 +1864,8 @@ mod exact_mimic_tests {
                 let state = robot
                     .state(&[q], Location::IDENTITY)
                     .expect("exact limit pose");
-                assert_eq!(state.joint_positions[2], multiplier * q);
-                assert_eq!(state.joint_rounding[2], 0.);
+                assert_eq!(state.pose.joint_positions[2], multiplier * q);
+                assert_eq!(state.pose.joint_rounding[2], 0.);
             }
         }
     }

@@ -100,19 +100,28 @@ fn external_robot_models_import_and_certify_mesh_motion() -> TestResult {
         eprintln!("skipping external robot models: GOLF_ROBOT_MODELS is unset");
         return Ok(());
     };
-    for (relative, count) in [
-        ("rebot_arm/urdf/ReBot_Arm_DM.urdf", 10),
-        ("rpo/urdf/rpo.urdf", 24),
+    for (relative, count, visual_count) in [
+        ("rebot_arm/urdf/ReBot_Arm_DM.urdf", 10, 34),
+        ("rpo/urdf/rpo.urdf", 24, 24),
     ] {
         let robot = Robot::load_urdf(&std::path::PathBuf::from(&root).join(relative))?;
         assert_eq!(robot.links().len(), count);
-        assert!(
+        assert_eq!(
             robot
                 .links()
                 .iter()
-                .any(|link| !link.visual_parts().is_empty())
+                .map(|link| link.visual_parts().len())
+                .sum::<usize>(),
+            visual_count
         );
-        assert!(robot.links().iter().any(|link| !link.parts().is_empty()));
+        assert_eq!(
+            robot
+                .links()
+                .iter()
+                .map(|link| link.parts().len())
+                .sum::<usize>(),
+            count
+        );
         check_assembly(&robot)?;
         let mut q = vec![0.; robot.joint_count()];
         robot.links().iter().for_each(|link| {
@@ -120,6 +129,7 @@ fn external_robot_models_import_and_certify_mesh_motion() -> TestResult {
                 q[i] = joint.limits[0] / 2. + joint.limits[1] / 2.;
             }
         });
+        check_owned_placements(&robot, &q)?;
         let a = robot.state(&q, Location::IDENTITY)?;
         let b = robot.state(&q, Location::translation(3., 4., 0.)?)?;
         let mut moved = vec![0.; count];
@@ -588,5 +598,77 @@ fn link_parts_keep_overlapping_solids_and_meshes_and_empty_frames() -> TestResul
     assert_eq!(collision.part().bodies().count(), 2);
     assert_eq!(collision.part().sheets().count(), 0);
     check_assembly(&robot)?;
+    Ok(())
+}
+
+fn check_owned_placements(robot: &Robot, positions: &[f64]) -> TestResult {
+    let mut owned = robot.owned_state(positions, Location::IDENTITY)?;
+    let address = owned.packed_placements()?.as_ptr();
+    for base in [
+        Location::IDENTITY,
+        (Location::translation(1000., -2000., 3000.)? * Location::rotation(31., -22., 17.)?)?,
+    ] {
+        owned.update(robot, positions, base)?;
+        let borrowed = robot.state(positions, base)?;
+        assert_eq!(owned.placements()?, borrowed.placements()?);
+        assert_eq!(address, owned.packed_placements()?.as_ptr());
+        for (matrix, location) in owned
+            .packed_placements()?
+            .iter()
+            .zip(borrowed.placements()?)
+        {
+            assert_eq!(&matrix[12..15], &location.position().to_array());
+            assert_eq!(
+                [matrix[3], matrix[7], matrix[11], matrix[15]],
+                [0., 0., 0., 1.]
+            );
+            for (column, axis) in
+                matrix
+                    .chunks_exact(4)
+                    .take(3)
+                    .zip([Vector3::X, Vector3::Y, Vector3::Z])
+            {
+                assert_eq!(&column[..3], &location.vector(axis).to_array());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn owned_pose_survives_robot_moves_and_updates_without_allocating() -> TestResult {
+    let xml = "<robot name='r'><link name='base'/><link name='arm'/><link name='tip'/><link name='copy'/>
+        <joint name='spin' type='revolute'><parent link='base'/><child link='arm'/><origin xyz='0.1 0.2 0.3' rpy='0.1 0.2 0.3'/><axis xyz='0 1 0'/><limit lower='-2' upper='2' velocity='1'/></joint>
+        <joint name='slide' type='prismatic'><parent link='arm'/><child link='tip'/><axis xyz='0 0 1'/><limit lower='-1' upper='1' velocity='1'/></joint>
+        <joint name='mimic' type='prismatic'><parent link='base'/><child link='copy'/><limit lower='-2' upper='2' velocity='1'/><mimic joint='slide' multiplier='-2' offset='0.01'/></joint></robot>";
+    let robot = Robot::from_urdf(xml, |_| panic!("no meshes"))?;
+    let pose = robot.owned_state(&[0., 0.], Location::IDENTITY)?;
+    let (robot, mut pose) = (robot, pose);
+    for positions in [[0., 0.], [45., 100.], [-90., -200.]] {
+        check_owned_placements(&robot, &positions)?;
+    }
+    let different = Robot::new("frame", vec![])?;
+    ALLOCATIONS.with(|count| count.set(Some(0)));
+    for _ in 0..1000 {
+        pose.update(&robot, &[45., 100.], Location::IDENTITY)?;
+        assert_eq!(pose.placements()?.len(), 4);
+        assert_eq!(pose.packed_placements()?.len(), 4);
+        assert!(
+            pose.update(&robot, &[f64::NAN, 0.], Location::IDENTITY)
+                .is_err()
+        );
+        assert!(pose.placements().is_err());
+        assert!(pose.packed_placements().is_err());
+        assert!(pose.update(&different, &[], Location::IDENTITY).is_err());
+        assert!(pose.update(&robot, &[], Location::IDENTITY).is_err());
+    }
+    let allocations = ALLOCATIONS.with(|count| count.replace(None));
+    assert_eq!(allocations, Some(0));
+    pose.update(&robot, &[0., 0.], Location::IDENTITY)?;
+    assert_eq!(
+        pose.placements()?,
+        robot.state(&[0., 0.], Location::IDENTITY)?.placements()?
+    );
+    eprintln!("owned pose: 1000 successful updates, 3000 failed updates, zero allocations");
     Ok(())
 }

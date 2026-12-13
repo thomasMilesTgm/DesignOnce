@@ -459,3 +459,17 @@ view. Load the transfer as an assembly, then move link occurrences with world pl
 order. Child assemblies use local transforms in the file; world placements must be applied as
 world transforms, or converted to parent-local transforms by the viewer. Export collision geometry
 separately for an overlay; `RobotState::enclosures()` supplies the query capsules.
+
+### Owned pose storage
+
+`robot.owned_state(positions, base)` returns `OwnedRobotState` without borrowing `Robot`, so a
+wasm wrapper can own both. Call `pose.update(&robot, positions, base)` each frame. The robot must
+have the same link count as the storage; a mismatch returns an error without allocating.
+`pose.placements()` matches `RobotState::placements()` exactly. `pose.packed_placements()` returns
+contiguous `[f64; 16]` matrices in link order, column-major, with translations in millimetres
+at indices 12–14. The matrix storage stays allocated across updates. Copy or view this storage
+from JavaScript after each successful update, observing the wrapper's memory-lifetime rules.
+
+Successful and failed updates allocate nothing. After any failed update, both accessors return
+an error until a successful update. The borrowed `RobotState` retains its query API and uses the
+same pose calculation.

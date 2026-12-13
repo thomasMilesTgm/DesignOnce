@@ -101,3 +101,7 @@ positive subnormal rates. Callers must enforce the rates used to construct their
   per link. Part indices follow link order. The pose has zero independent joint positions and mimic
   offsets; invalid zero positions return an error. Chord and angle tolerances are caller parameters,
   in millimetres and degrees. Visual and collision assemblies are independently selectable.
+- `OwnedRobotState` does not borrow `Robot`. Successful updates give exactly the same placements
+  as `RobotState`, and packed column-major `[f64; 16]` world matrices in link order, in millimetres.
+  Updates and accessors allocate nothing, including failures. A different robot link count is
+  rejected. Both placement accessors reject a failed state until a successful update.
