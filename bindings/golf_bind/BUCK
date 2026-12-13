@@ -35,6 +35,7 @@ _PY_FEATURES = ["python"] + (["cadmpeg"] if _CADMPEG else [])
 _PY_OPTIONAL_DEPS = ["oss//golf/crates/golf_cadmpeg_io:golf_cadmpeg_io"] if _CADMPEG else []
 
 _JS_DEPS = [
+    "oss//golf_simulation:golf_simulation",
     "third_party//rust:js-sys",
     "third_party//rust:wasm-bindgen",
 ]

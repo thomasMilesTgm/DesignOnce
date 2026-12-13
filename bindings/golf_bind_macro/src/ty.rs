@@ -29,6 +29,8 @@ pub enum Ty {
     Colour,
     Id,
     Bytes,
+    /// A JavaScript typed array retained by reference, without copying its elements.
+    JsF64Array,
     /// A wrapped class or enumeration, by its binding name. By reference it is a class, by value
     /// an enumeration.
     Class {
@@ -122,6 +124,9 @@ pub fn classify(ty: &Type) -> syn::Result<Ty> {
                 .last()
                 .ok_or_else(|| syn::Error::new(ty.span(), "expected a type"))?;
             Ok(match segment.ident.to_string().as_str() {
+                "Float64Array" if p.path.segments.first().is_some_and(|s| s.ident == "js_sys") => {
+                    Ty::JsF64Array
+                }
                 "f64" => Ty::F64,
                 "bool" => Ty::Bool,
                 "String" => Ty::Str,
@@ -210,6 +215,7 @@ impl Ty {
 
     pub fn py_arg(&self) -> syn::Result<TokenStream> {
         Ok(match self {
+            Ty::JsF64Array => return Err(unsupported("a Python argument")),
             Ty::F64 => quote!(f64),
             Ty::Bool => quote!(bool),
             Ty::Str | Ty::Id => quote!(::std::string::String),
@@ -229,6 +235,7 @@ impl Ty {
             Ty::Events => quote!(::core::option::Option<::pyo3::Py<::pyo3::PyAny>>),
             Ty::Selector(_) => quote!(crate::__py::FilterOrFunction),
             Ty::Vec(inner) => match &**inner {
+                Ty::Bytes => quote!(::std::vec::Vec<::std::vec::Vec<u8>>),
                 Ty::Class { name, .. } => {
                     quote!(<crate::py::#name as crate::__py::HasMany>::Many)
                 }
@@ -316,6 +323,7 @@ impl Ty {
 
     pub fn py_ret(&self) -> syn::Result<TokenStream> {
         Ok(match self {
+            Ty::JsF64Array => return Err(unsupported("a Python result")),
             Ty::Unit => quote!(()),
             Ty::F64 => quote!(f64),
             Ty::Bool => quote!(bool),
@@ -393,6 +401,7 @@ impl Ty {
 
     pub fn js_arg(&self) -> syn::Result<TokenStream> {
         Ok(match self {
+            Ty::JsF64Array => quote!(::js_sys::Float64Array),
             Ty::F64 | Ty::Usize => quote!(f64),
             Ty::Bool => quote!(bool),
             Ty::Str | Ty::Id => quote!(::std::string::String),
@@ -410,6 +419,7 @@ impl Ty {
             Ty::Events => quote!(::core::option::Option<::js_sys::Function>),
             Ty::Selector(_) => quote!(&crate::js::Filter),
             Ty::Vec(inner) => match &**inner {
+                Ty::Bytes => quote!(::js_sys::Array),
                 Ty::Class { name, .. } => quote!(&<crate::js::#name as crate::__js::HasList>::List),
                 Ty::P3 | Ty::P2 => quote!(::std::vec::Vec<f64>),
                 Ty::Id | Ty::Str => quote!(::std::vec::Vec<::std::string::String>),
@@ -446,6 +456,7 @@ impl Ty {
             Ty::Selector(_) => quote!(crate::Selector::Filter(#e.0)),
             Ty::Class { by_ref: false, .. } => quote!(::core::convert::Into::into(#e)),
             Ty::Vec(inner) => match &**inner {
+                Ty::Bytes => quote!(crate::__js::byte_arrays(#name, #e)?),
                 Ty::Class { .. } => quote!(crate::__js::JsItems::items(#e)),
                 Ty::P3 => quote!(
                     crate::__convert::points(#name, &#e, 3, crate::__convert::vector3)
@@ -476,6 +487,7 @@ impl Ty {
 
     pub fn js_ret(&self) -> syn::Result<TokenStream> {
         Ok(match self {
+            Ty::JsF64Array => quote!(::js_sys::Float64Array),
             Ty::Unit => quote!(()),
             Ty::F64 => quote!(f64),
             Ty::Bool => quote!(bool),
@@ -590,6 +602,7 @@ impl Ty {
         match self {
             Ty::Unit => "None".into(),
             Ty::F64 => "float".into(),
+            Ty::JsF64Array => "list[float]".into(),
             Ty::Bool => "bool".into(),
             Ty::Str | Ty::Id => "str".into(),
             Ty::Usize | Ty::U32 => "int".into(),

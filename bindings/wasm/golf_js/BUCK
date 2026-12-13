@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 load("@oss//build/ainc/config.bzl", "rust_config")
+load("@oss//build/ainc/toolchains:wasm.bzl", "kmart_wasm")
 
 # Each target is built for wasm32: its `modifiers` override the host cpu and os that the root PACKAGE
 # sets, which would otherwise win over `default_target_platform`.
@@ -29,13 +30,23 @@ rust_library(
     visibility = ["PUBLIC"],
 )
 
+# Without the optional target-feature hints, wasm-bindgen uses its stack return ABI.
+# Multi-value results would allocate a temporary JavaScript array on every pose call.
+genrule(
+    name = "golf_js-bindgen-input",
+    out = "golf_js.wasm",
+    cmd = "{} --strip-target-features $(location :golf_js[cdylib]) -o $OUT".format(kmart_wasm.wasm_opt),
+    default_target_platform = "oss//build/platforms:wasm32",
+    modifiers = ["prelude//cpu:wasm32", "prelude//os:none"],
+)
+
 # The package for Node: golf_js.js, its WebAssembly module and its TypeScript types. It uses the
 # wasm-bindgen command built from the same version as the `wasm-bindgen` crate, which the command
 # needs.
 genrule(
     name = "golf_js-node",
     out = "golf_js",
-    cmd = "mkdir -p $OUT && $(exe third_party//rust:wasm-bindgen-cli-bin) --target nodejs --out-dir $OUT --out-name golf_js $(location :golf_js[cdylib])",
+    cmd = "mkdir -p $OUT && $(exe third_party//rust:wasm-bindgen-cli-bin) --target nodejs --out-dir $OUT --out-name golf_js $(location :golf_js-bindgen-input)",
     default_target_platform = "oss//build/platforms:wasm32",
     modifiers = ["prelude//cpu:wasm32", "prelude//os:none"],
     visibility = ["PUBLIC"],
@@ -45,7 +56,7 @@ genrule(
 genrule(
     name = "golf_js-web",
     out = "golf_js",
-    cmd = "mkdir -p $OUT && $(exe third_party//rust:wasm-bindgen-cli-bin) --target web --out-dir $OUT --out-name golf_js $(location :golf_js[cdylib])",
+    cmd = "mkdir -p $OUT && $(exe third_party//rust:wasm-bindgen-cli-bin) --target web --out-dir $OUT --out-name golf_js $(location :golf_js-bindgen-input)",
     default_target_platform = "oss//build/platforms:wasm32",
     modifiers = ["prelude//cpu:wasm32", "prelude//os:none"],
     visibility = ["PUBLIC"],
@@ -116,4 +127,26 @@ sh_test(
     resources = ["test/fixtures.mjs"],
     default_target_platform = "oss//build/platforms:wasm32",
     modifiers = ["prelude//cpu:wasm32", "prelude//os:none"],
+)
+
+rust_binary(
+    name = "robot_reference",
+    srcs = ["test/robot_reference.rs"],
+    crate_root = "test/robot_reference.rs",
+    edition = "2024",
+    deps = [
+        "oss//golf:golf",
+        "oss//golf_simulation:golf_simulation",
+        "third_party//rust:serde_json",
+    ],
+)
+
+sh_test(
+    name = "test-robots",
+    test = "test/robots.sh",
+    args = [
+        "$(location :golf_js-node)",
+        "$(location :robot_reference)",
+    ],
+    resources = ["test/robots.mjs"],
 )

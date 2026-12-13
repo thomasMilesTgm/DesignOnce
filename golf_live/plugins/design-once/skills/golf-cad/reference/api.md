@@ -11,6 +11,7 @@
 - [Images](#images)
 - [Differences](#differences)
 - [Overlaps](#overlaps)
+- [URDF robots](#urdf-robots)
 - [Engineering simulations](#engineering-simulations)
 - [System models](#system-models)
 - [Assembly comparison](#assembly-comparison)
@@ -691,6 +692,26 @@ Totals support the explanation. They do not replace the revision report and its 
   method; for the mesh method, each triangle's area times its face's mesh deviation, none for flat
   faces and faces of triangles. A finer `chord` lowers it on curved faces. `contacts` estimates an
   overlap whose intersection fails the same way.
+
+## URDF robots
+
+`Robot.from_urdf(xml, mesh_names, mesh_bytes)` imports in-memory URDF and STL data synchronously.
+Mesh names match filename attributes exactly; supply one byte string per name. Errors name the
+invalid link or joint. `robot.links()` returns `RobotLink` values with `name()` and `parent()`
+(parent index, or `None`). `robot.joints()` returns independent `RobotJoint` values in position
+order, with `name()`, `kind()` and inclusive `limits()`. Revolute positions use degrees, prismatic
+positions use mm; fixed and mimic joints consume no input.
+
+`robot.visual_assembly(chord, angle)` and `robot.collision_assembly(chord, angle)` return assembly
+transfer bytes, with one named part per link. Chord uses mm and angle uses degrees. Import those
+bytes with `import_transfer` to use the assembly in a builder, or load them in Cinema JS.
+
+`robot.pose()` creates a `RobotPose`. `pose.update(positions, base)` takes independent positions
+and `[x, y, z, yawDegrees]` in mm and degrees. `pose.placements()` returns packed column-major 4×4
+world matrices in link order. Assembly export and pose creation require valid zero positions.
+A failed update invalidates placement access until a successful update. These classes also exist
+in golf_js; its update inputs and reused placement output are `Float64Array` values. Python returns
+a new list. Neither interface performs collision queries or exposes clearance enclosures.
 
 ## Engineering simulations
 

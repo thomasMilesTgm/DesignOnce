@@ -34,6 +34,7 @@ mod path;
 mod placement;
 mod recording;
 mod results;
+mod robot;
 mod session;
 mod simulation;
 mod sketch;
@@ -44,6 +45,10 @@ pub use topology::Selector;
 
 golf_bind_macro::module! {
     classes: [
+        robot::Robot,
+        robot::RobotLink,
+        robot::RobotJoint,
+        robot::RobotPose,
         #[python_only]
         simulation::SimulationSettings,
         #[python_only]

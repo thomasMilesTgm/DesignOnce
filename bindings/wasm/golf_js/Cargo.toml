@@ -24,3 +24,12 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(buck_build)'] }
 [dependencies]
 golf_bind = { workspace = true, features = ["js"] }
 wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+golf = { workspace = true }
+golf_simulation = { workspace = true }
+serde_json = { workspace = true }
+
+[[example]]
+name = "robot_reference"
+path = "test/robot_reference.rs"

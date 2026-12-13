@@ -45,6 +45,8 @@ pub struct ClassArgs {
     pub list: bool,
     /// Whether the class changes: its methods may take `&mut self`, and it is not copied.
     pub mutable: bool,
+    /// Python values must remain on their creating thread.
+    pub unsendable: bool,
     /// Lists retain snapshots and return editable forks.
     pub snapshot: bool,
     /// Whether only Python has the class. Its methods are all Python-only.
@@ -72,6 +74,8 @@ impl ClassArgs {
                 out.list = true;
             } else if meta.path.is_ident("snapshot") {
                 out.snapshot = true;
+            } else if meta.path.is_ident("unsendable") {
+                out.unsendable = true;
             } else if meta.path.is_ident("mutable") {
                 out.mutable = true;
             } else if meta.path.is_ident("python_only") {
@@ -454,6 +458,7 @@ fn args_fallible(args: &[Arg]) -> bool {
         match t {
             Ty::Usize | Ty::P3 | Ty::P2 | Ty::Colour | Ty::Id | Ty::Tolerance => true,
             Ty::Opt(inner) if matches!(**inner, Ty::Class { by_ref: true, .. }) => true,
+            Ty::Vec(inner) if matches!(**inner, Ty::Bytes) => true,
             Ty::Vec(inner) | Ty::Opt(inner) => fallible(inner),
             _ => false,
         }
@@ -885,6 +890,7 @@ fn summary(ty: &Ty, v: &TokenStream) -> TokenStream {
             ::golf::modelling_api::Tolerance::Given(__t) => ::std::format!("{}", __t.get()),
         }),
         Ty::Unit
+        | Ty::JsF64Array
         | Ty::Colour
         | Ty::Id
         | Ty::Events
@@ -1328,11 +1334,12 @@ fn python(
             )
         }
     };
+    let unsendable = options.unsendable.then(|| quote!(unsendable,));
     let derive_clone = (!options.mutable && !options.snapshot).then(|| quote!(#[derive(Clone)]));
     Ok(quote! {
         #(#docs)*
         #[cfg(feature = "python")]
-        #[::pyo3::pyclass(#class_attrs #sequence_flag name = #python_name, module = "golf_py")]
+        #[::pyo3::pyclass(#unsendable #class_attrs #sequence_flag name = #python_name, module = "golf_py")]
         #derive_clone
         pub struct #py_name(pub(crate) #api);
 

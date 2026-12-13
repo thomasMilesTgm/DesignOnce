@@ -17,6 +17,7 @@ with both features on compiles too, as `cargo build --workspace` builds it.
 | `src/placement.rs`           | `Location`, `Axis`, `Plane`, `Align`                                                                           |
 | `src/sketch.rs`              | `SketchCurve`, `Sketch`                                                                                        |
 | `src/path.rs`                | `Path`, `PathSplineBuilder`, `EndCondition`, `Spacing`, `Knots`                                                |
+| `src/robot.rs`              | URDF robots, link/joint metadata, assembly transfers and reusable poses |
 | `src/part.rs`                | `Part`, `Keep`, `Tolerance`                                                                                    |
 | `src/topology.rs`            | `Body`, `Sheet`, `Wireframe`, `Face`, `Edge`, `Vertex`, `Filter`, `SortBy`, the kinds and the three selections |
 | `src/results.rs`             | `BoundingBox`, `Distance`, `Issue`, `Record`, `RecordSource`, `Mesh`, `StepImport`                             |
@@ -118,6 +119,7 @@ Options of a class, as `#[class(...)]`: `wraps = <API type>`; `eq` and `hash`, b
 `list`, a JavaScript list class `XList` for passing several; `selection = XList`, the selection
 class that holds several; `sequence(item = <API type>)`, for a selection class itself; `mutable`, a
 class whose methods take `&mut self`; `python_only`, a class JavaScript does not have. Use
+`unsendable` for Python objects that must stay on their creating thread, and
 `snapshot` for an independently editable class whose lists store snapshots and return forks.
 
 `#[enumeration(wraps = <API type>)]` describes an enum of the API, and `#[function]` a module-level
@@ -162,3 +164,9 @@ JavaScript. Register a part with `add_part(part, location)`, select its `part(oc
 `clear_pairs()` disables pairing. Edge-point parameters are native parameters, not fractions.
 Inspection angles, and the angular tolerance of `relations`, are in degrees. Increments left out of
 `precision` keep their current values.
+
+`Vec<Vec<u8>>` arguments accept a sequence of bytes in Python and an array of `Uint8Array` in
+JavaScript. `js_only` methods may use `js_sys::Float64Array` directly to retain a JS array without
+copying it through a Rust `Vec`; the description owns validation and storage reuse. Paired
+`python_only` methods supply the corresponding Python sequence interface. The Robot contract is
+in [golf_js](../wasm/golf_js/README.md#robots).

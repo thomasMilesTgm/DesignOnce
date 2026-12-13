@@ -95,6 +95,38 @@ class OpenedError(FailedError):
     part: Part
     sheets: list[Sheet]
 
+class Robot:
+    @staticmethod
+    def from_urdf(xml: str, mesh_names: Sequence[str], mesh_bytes: Sequence[bytes]) -> Robot:
+        """Imports URDF synchronously; mesh names match the filename attributes exactly."""
+    def links(self) -> list[RobotLink]:
+        """Link order is shared by parent indices, assembly part indices and pose matrices."""
+    def joints(self) -> list[RobotJoint]:
+        """Independent joints in position order; fixed and mimic joints consume no positions."""
+    def visual_assembly(self, chord: float, angle: float) -> bytes:
+        """Assembly transfer bytes at zero positions, with chord in mm and angle in degrees."""
+    def collision_assembly(self, chord: float, angle: float) -> bytes:
+        """Collision geometry as assembly transfer bytes; tolerances use mm and degrees."""
+    def pose(self) -> RobotPose:
+        """Creates independent pose storage at zero positions, retaining the robot until freed."""
+
+class RobotLink:
+    def name(self) -> str: ...
+    def parent(self) -> int | None:
+        """Parent index in links(), or no parent for the root."""
+
+class RobotJoint:
+    def name(self) -> str: ...
+    def kind(self) -> str:
+        """Revolute positions use degrees; prismatic positions use mm."""
+    def limits(self) -> list[float]:
+        """Inclusive position limits in degrees or mm, according to kind()."""
+
+class RobotPose:
+    def update(self, positions: Sequence[float], base: Sequence[float]) -> None: ...
+    def placements(self) -> list[float]:
+        """Packed column-major world matrices in link order, with translations in mm."""
+
 class SimulationSettings:
     def __init__(self, timestep_seconds: float = ..., gravity_mm_s2: Sequence[float] = (0.0, 0.0, 0.0)) -> None: ...
     def with_meshing(self, chord_mm: float, angle_degrees: float) -> SimulationSettings: ...

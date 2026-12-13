@@ -103,3 +103,25 @@ impl golf_session::Events for Callback {
         }
     }
 }
+
+/// Copies a list of byte arrays, rejecting values that are not Uint8Array instances.
+pub fn byte_arrays(
+    operation: &'static str,
+    arrays: js_sys::Array,
+) -> Result<Vec<Vec<u8>>, JsValue> {
+    use wasm_bindgen::JsCast;
+    arrays
+        .iter()
+        .map(|value| {
+            value
+                .dyn_into::<js_sys::Uint8Array>()
+                .map(|bytes| bytes.to_vec())
+                .map_err(|_| {
+                    error(crate::__convert::invalid(
+                        operation,
+                        "mesh bytes must be Uint8Array values",
+                    ))
+                })
+        })
+        .collect()
+}
