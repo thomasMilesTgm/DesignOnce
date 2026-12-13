@@ -677,10 +677,10 @@ export function faceSuccessors(
       })
     )
       return null;
-    const prior = previous[Number(old.path.slice(1))];
+    const prior = previous.find((use) => use.path === old.path);
     const index = current.findIndex((use) => use.leaf === old.leaf);
     if (!prior || index < 0) return null;
-    const next = faceIdentity(after, `/${index}`, old.face);
+    const next = faceIdentity(after, current[index].path, old.face);
     if (!next || next.leaf !== old.leaf || next.body !== old.body) return null;
     const edits = change.bodies.filter((edit) =>
       [edit.versions[0], edit.versions[2]].some((version) => fileKey(version) === old.part),

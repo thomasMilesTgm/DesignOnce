@@ -263,6 +263,57 @@ when the full bounding sphere fits. Otherwise it uses the centre hit. The choice
 orbits until pan, zoom, a camera change or a bounds change. For a fixed box-centre rule, set
 `viewer.orbitPivot = 'modelCenter'` and leave `modelClickPivot` off.
 
+## Animated assemblies
+
+Transfers retain their group and occurrence tree. `model.children`, `node.children`, `parent`,
+`traverse`, `find`, tree selection and ancestor visibility use the transfer's child-index paths.
+The transfer root is represented by the model. Flat transfers retain `/0`, `/1`, etc. Repeated
+occurrence names retain their existing `_2`, `_3` suffixes; groups keep their authored names.
+
+```ts
+model.setPlacements(paths: readonly string[], matrices: Float32Array | Float64Array): this
+```
+
+Load the transfer once, resolve link paths once, and reuse a packed array each frame:
+
+```js
+const model = await viewer.load('robots.golf-transfer');
+const paths = linkNames.map((name) => model.find(name).path);
+const matrices = new Float64Array(paths.length * 16);
+function animate() {
+  solver.writeWorldPlacements(matrices);
+  model.setPlacements(paths, matrices);
+  requestAnimationFrame(animate);
+}
+requestAnimationFrame(animate);
+```
+
+Each consecutive 16 values is a **column-major, world-space occurrence placement** for the
+corresponding path. Translation occupies indices 12–14 and is in **millimetres**. Rotation is a
+unit, right-handed 3×3 matrix; the last row is `[0, 0, 0, 1]`. Scale, shear, reflections,
+non-finite values, duplicate paths, group paths and incorrect buffer lengths are rejected before
+any changes are applied. Float32 rotation rounding is accepted. The input is copied synchronously,
+so a WASM memory view can be reused immediately.
+
+World placements match a solver's output without recomputing its kinematic tree in JavaScript.
+Every instance has its own world placement: moving one does not move its descendants. Update all
+moving links, including the visual and collision occurrences, in the same call. A body retains
+its local placement within the occurrence. Existing `position` and `rotation` styles remain local
+offsets: drawing uses `worldPlacement × styleOffset × bodyPlacement`. Start animation with zero
+style offsets when matrices describe the complete link motion.
+
+The batch updates transforms synchronously and requests one frame. It retains geometry buffers,
+BVHs, materials, visibility and selection; it does not re-tessellate or process appearance.
+Previously queued style changes are flushed first. Picking, outlines, bounds and new measurement
+requests use the latest placements. Moving measured geometry clears the open measurement result
+and its pending request; select surfaces again to measure the new pose. Placements belong to one
+viewer and reset when its model tree is replaced, including by a transfer change. Styles and
+visibility continue to follow the ordinary model lifecycle.
+
+Run `buck2 run -m release oss//cinema_js:measure_placements` for the 5 × 14 link example, with a
+visual and collision occurrence per link. It compares `style()` and matrices in system Chrome
+with SwiftShader; see [the benchmark method](bench/placements.md).
+
 ## Camera projection
 
 `viewer.camera.projection` is `'orthographic'` by default; `'perspective'` keeps the direction,

@@ -130,6 +130,12 @@ export interface RenderPort {
    * `duration` animates its offset.
    */
   setStyles(model: string, body: string, instances: InstanceStyle[]): void;
+  /** Change occurrence matrices without resolving or uploading appearance. */
+  setPlacements(
+    model: string,
+    body: string,
+    rows: readonly { index: number; matrix: number[] }[],
+  ): void;
   /** Replaces or clears a named temporary appearance without changing authored styles. */
   setDisplayLayer(name: string, rows: readonly DisplayRow[] | null, capture: boolean): void;
   /** Forgets temporary rows before a model name may be reused. */

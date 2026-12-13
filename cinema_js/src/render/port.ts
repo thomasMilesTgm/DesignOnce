@@ -10,6 +10,7 @@ import { type DisplayRow, displayStyles } from '../api/display-layer.ts';
 import type { CurveStyle, InputHandler, InstanceStyle, RenderPort } from '../api/port.ts';
 import type { CameraState } from '../core/camera.ts';
 import { look } from '../core/look.ts';
+import { moved } from '../core/move.ts';
 import { overlayLabels } from '../core/overlay-labels.ts';
 import { AssemblyTreePanel } from '../ui/assembly-tree.ts';
 import { OverlayControls } from '../ui/controls.ts';
@@ -286,6 +287,22 @@ export function createRenderPort(element: HTMLElement): RenderPort {
         rows: instances.map((row) => ({ ...row, duration: 0 })),
       });
       applyStyles(model, body, instances);
+    },
+    setPlacements(model, body, updates) {
+      const rows = authored.get(JSON.stringify([model, body]))?.rows;
+      if (!rows) return;
+      const placed = updates.map(({ index, matrix }) => {
+        const row = rows[index];
+        row.matrix = matrix;
+        return {
+          index,
+          matrix: [...moved(matrix, row.offset.position, row.offset.rotation, row.bodyToPart)],
+        };
+      });
+      faceIds.invalidate();
+      scene.setPlacements(model, body, updates);
+      picks.setPlacements(model, body, placed);
+      controls.placementsChanged(model);
     },
     setDisplayLayer(name, rows, capture) {
       if (rows)

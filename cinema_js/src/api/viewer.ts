@@ -16,13 +16,14 @@ import { invalid, ViewerError } from '../core/errors.ts';
 import type { HomeStep } from '../core/home.ts';
 import { look } from '../core/look.ts';
 import { ModeState } from '../core/modes.ts';
-import { moved } from '../core/move.ts';
+import { moved, product } from '../core/move.ts';
 import {
   checkOptions,
   defaultOptions,
   type ViewerConfiguration,
   type ViewerOptions,
 } from '../core/options.ts';
+import { checkPlacement, inversePlacement } from '../core/placements.ts';
 import { project } from '../core/projection.ts';
 import type { CameraCommand } from '../core/resolve-camera.ts';
 import type { Shape } from '../core/shapes.ts';
@@ -1007,22 +1008,11 @@ export class Viewer implements ModelHost, SectionHost {
       throw invalid(op, 'takes two instances');
     }
     const owners = [this.checkedInstance(a), this.checkedInstance(b)];
-    const at = (i: Instance) => {
-      const node = this.nodes(i.model.name).find((n) => n.path === i.path);
-      const s = this.styles.resolve({ model: i.model.name, path: i.path });
-      return {
-        model: i.model.name,
-        path: i.path,
-        matrix: [
-          ...moved(
-            node?.partToWorld ?? node?.location ?? IDENTITY,
-            s.position,
-            s.rotation,
-            node?.bodyToPart,
-          ),
-        ],
-      };
-    };
+    const at = (i: Instance) => ({
+      model: i.model.name,
+      path: i.path,
+      matrix: [...this.placement(i.model.name, i.path)],
+    });
     // A model the Boolean makes is shown only if it is made.
     const had = this.showing.has(model);
     this.showing.add(model);
@@ -1903,6 +1893,65 @@ export class Viewer implements ModelHost, SectionHost {
       throw new ViewerError('NotFound', `model ${model} is not shown in this viewer`);
   }
 
+  private readonly placements = new WeakMap<TreeNodeData, number[]>();
+
+  /** Current body-to-world matrix, including authored style offsets. */
+  placement(model: string, path: string): readonly number[] {
+    const node = this.nodes(model).find((node) => node.path === path);
+    if (!node) throw invalid('placement', `unknown instance ${path}`);
+    const style = this.styles.resolve({ model, path });
+    return moved(
+      this.placements.get(node) ?? node.partToWorld ?? node.location ?? IDENTITY,
+      style.position,
+      style.rotation,
+      node.bodyToPart,
+    );
+  }
+
+  /** Set absolute occurrence placements; called by Model.setPlacements. */
+  setPlacements(
+    model: string,
+    paths: readonly string[],
+    matrices: Float32Array | Float64Array,
+  ): void {
+    this.check();
+    if (
+      !Array.isArray(paths) ||
+      !(matrices instanceof Float32Array || matrices instanceof Float64Array) ||
+      matrices.length !== paths.length * 16
+    )
+      throw invalid('setPlacements', 'needs paths and exactly 16 typed-array values per path');
+    const index = this.instanceIndex(model);
+    const unique = new Set<string>();
+    const nodes: TreeNodeData[] = [];
+    for (let i = 0; i < paths.length; i++) {
+      const path = paths[i];
+      if (typeof path !== 'string')
+        throw invalid('setPlacements', `paths[${i}] needs a string instance path`);
+      const node = index.paths.get(path)?.find((node) => node.path === path);
+      if (!node || unique.has(path))
+        throw invalid('setPlacements', `unknown or repeated instance ${path}`);
+      unique.add(path);
+      checkPlacement(matrices, i * 16);
+      nodes.push(node);
+    }
+    // Validate the whole batch before touching either styles or placements.
+    if (!nodes.length) return;
+    this.sendStyles();
+    const bodies = new Map<string, { index: number; matrix: number[] }[]>();
+    nodes.forEach((node, i) => {
+      const matrix = Array.from(matrices.subarray(i * 16, i * 16 + 16));
+      this.placements.set(node, matrix);
+      const body = node.part as string;
+      const rows = bodies.get(body) ?? [];
+      rows.push({ index: (index.bodies.get(body) ?? []).indexOf(node), matrix });
+      bodies.set(body, rows);
+    });
+    for (const [body, rows] of bodies) this.port.setPlacements(model, body, rows);
+    this.boundsVersion++;
+    if (this.boxDrag?.active) this.previewBox();
+  }
+
   nodes(model: string): TreeNodeData[] {
     return this.session.models.get(model)?.nodes ?? [];
   }
@@ -2219,11 +2268,17 @@ export class Viewer implements ModelHost, SectionHost {
    * it ends, each body once, so styling instances one at a time costs as much as styling them
    * together.
    */
-  restyle(model: string, duration = 0, paths?: string[], skipFit = false): void {
+  restyle(
+    model: string,
+    duration = 0,
+    paths?: string[],
+    skipFit = false,
+    refreshTree = true,
+  ): void {
     if (this.refreshReferenceVisibility(model)) this.visibilityChanged(model, paths ?? ['']);
     this.boundsVersion += 1;
     if (!skipFit) this.fitWhileUntouched();
-    this.queueTreeRefresh();
+    if (refreshTree) this.queueTreeRefresh();
     let pending = this.pendingStyles.get(model);
     if (!pending) {
       pending = { bodies: new Set(), durations: new Map() };
@@ -2396,7 +2451,7 @@ export class Viewer implements ModelHost, SectionHost {
         }
         return {
           path: node.path,
-          matrix: node.partToWorld ?? node.location ?? IDENTITY,
+          matrix: this.placements.get(node) ?? node.partToWorld ?? node.location ?? IDENTITY,
           bodyToPart: node.bodyToPart,
           pickable: s.pickable && s.visible,
           face: {
@@ -2532,7 +2587,7 @@ export class Viewer implements ModelHost, SectionHost {
         use.leaf ?? String(i),
         {
           name: use.name,
-          geometry: this.nodes(model)[i]?.part,
+          geometry: this.nodes(model).find((node) => node.path === use.path)?.part,
           body: entry.file.bodies[use.body],
         },
       ]),
@@ -2544,7 +2599,7 @@ export class Viewer implements ModelHost, SectionHost {
       const old = previous.get(use.leaf ?? String(i));
       if (!old) continue;
       renames.set(old.name, use.name);
-      const geometry = update.nodes[i].part;
+      const geometry = update.nodes.find((node) => node.path === use.path)?.part;
       if (old.geometry && geometry && !geometryNames.has(old.geometry) && !retained.has(geometry)) {
         geometryNames.set(old.geometry, geometry);
         retained.set(geometry, old.body);
@@ -2676,6 +2731,30 @@ export class Viewer implements ModelHost, SectionHost {
         : [expected]
       : [])
       this.assertCurrentOwner(model, owner);
+    const reference = (ref: { model: string; path: string; matrix?: number[] }) => {
+      const file = this.session.transfers.get(ref.model);
+      const matrix = ref.matrix ?? [...this.placement(ref.model, ref.path)];
+      if (!file) return { ...ref, matrix };
+      const index = file.instances.findIndex((use) => use.path === ref.path);
+      if (index < 0) throw invalid('instance', `unknown transfer occurrence ${ref.path}`);
+      return {
+        ...ref,
+        path: `/${index}`,
+        matrix: product(matrix, inversePlacement(file.instances[index].location)),
+      };
+    };
+    if (kind === 'inspect' || kind === 'combine') {
+      const data = payload as {
+        a: Parameters<typeof reference>[0];
+        b?: Parameters<typeof reference>[0];
+      };
+      payload = { ...data, a: reference(data.a), ...(data.b ? { b: reference(data.b) } : {}) };
+    } else if (kind === 'inspectFaces') {
+      const data = payload as { faces: Parameters<typeof reference>[0][] };
+      payload = { ...data, faces: data.faces.map(reference) };
+    } else if (kind === 'info') {
+      payload = reference(payload as Parameters<typeof reference>[0]);
+    }
     const result = await this.session.client.request<T>(kind, payload);
     if (this.kernelLost) {
       this.kernelLost = false;
@@ -3243,19 +3322,14 @@ export class Viewer implements ModelHost, SectionHost {
         if (!body || !Number.isFinite(body.bounds.min[0])) {
           continue;
         }
-        const { position, rotation, visible } = this.styles.resolve({ model, path: node.path });
+        const { visible } = this.styles.resolve({ model, path: node.path });
         // The box of everything shown, and of a whole model, holds what is drawn: a hidden model,
         // such as another version kept loaded, does not move the camera's fit or the spin's pivot.
         // A node or a selection keeps its box while hidden, for pages that frame a part first.
         if (!visible && !(wanted instanceof Node || wanted instanceof Selection)) {
           continue;
         }
-        const m = moved(
-          node.partToWorld ?? node.location ?? IDENTITY,
-          position,
-          rotation,
-          node.bodyToPart,
-        );
+        const m = this.placement(model, node.path);
         for (let c = 0; c < 8; c += 1) {
           const p = [0, 1, 2].map((k) => ((c >> k) & 1 ? body.bounds.max[k] : body.bounds.min[k]));
           for (let k = 0; k < 3; k += 1) {

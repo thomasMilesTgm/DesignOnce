@@ -744,3 +744,48 @@ test('the revision slider shows labels, nodes on the track and region badges, no
     control.dispose();
     assert.equal(root.find('golf-revisions').length, 0);
   }));
+
+test('motion clears a measured assembly and rejects its late inspection result', async () => {
+  let resolve!: (report: unknown) => void;
+  let controls!: OverlayControls;
+  let root!: Element;
+  dom((holder, element) => {
+    root = element;
+    controls = new OverlayControls(
+      holder,
+      new Element() as unknown as HTMLCanvasElement,
+      () => ({
+        model: 'robot',
+        instance: '/0/0',
+        kind: 'face',
+        id: 'Face(1v1)',
+        point: [0, 0, 0],
+        depth: 1,
+      }),
+      () => {},
+      () => {},
+    );
+    controls.setInspector(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+    controls.show(true);
+    controls.setActive(true);
+    controls.measureAt([5, 6]);
+    controls.placementsChanged('other');
+    assert.equal(
+      root.find('golf-measurement-status')[0].textContent,
+      'Inspecting selected surfaces…',
+    );
+    controls.placementsChanged('robot');
+  });
+  resolve({ diagnostics: [], measurements: [] });
+  await Promise.resolve();
+  assert.equal(root.find('golf-inspection-row').length, 0);
+  assert.equal(
+    root.find('golf-measurement-status')[0].textContent,
+    'Assembly moved. Select surfaces to measure again.',
+  );
+});

@@ -149,6 +149,21 @@ export class PickScene {
         excludedFaces: new Set(i.excludedFaces),
       }));
   }
+  /** Move existing instances, preserving geometry BVHs and visibility. */
+  setPlacements(
+    model: string,
+    body: string,
+    rows: readonly { index: number; matrix: number[] }[],
+  ): void {
+    const entry = this.bodies.get(`${model}\u0000${body}`);
+    if (!entry) return;
+    for (const row of rows) {
+      const instance = entry.instances[row.index];
+      if (instance) instance.matrix = row.matrix;
+    }
+    this.version++;
+  }
+
   /** Whether the instance at `path` is drawn: neither hidden nor fully transparent. */
   isDrawn(model: string, path: string): boolean {
     for (const body of this.bodies.values())

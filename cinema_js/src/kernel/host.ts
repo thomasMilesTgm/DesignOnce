@@ -5,6 +5,7 @@
 // (DESIGN.md §7.1, §7.5). It runs in a worker, or on the page in page mode.
 
 import { invalid, ViewerError } from '../core/errors.ts';
+import { checkPlacement } from '../core/placements.ts';
 import { bodyChanges } from './changes.ts';
 import {
   type GolfLocation,
@@ -258,24 +259,7 @@ export class KernelHost {
       throw invalid('at', 'needs golf Location values or column-major 4x4 matrices');
     }
     const m = value;
-    // Allow the rounding from a Float32Array supplied by the renderer.
-    const tolerance = 1e-6;
-    const dot = (i: number, j: number) => m[i] * m[j] + m[i + 1] * m[j + 1] + m[i + 2] * m[j + 2];
-    const determinant =
-      m[0] * (m[5] * m[10] - m[6] * m[9]) +
-      m[1] * (m[6] * m[8] - m[4] * m[10]) +
-      m[2] * (m[4] * m[9] - m[5] * m[8]);
-    if (
-      m[3] !== 0 ||
-      m[7] !== 0 ||
-      m[11] !== 0 ||
-      m[15] !== 1 ||
-      ![0, 4, 8].every((i) => Math.abs(dot(i, i) - 1) <= tolerance) ||
-      ![dot(0, 4), dot(4, 8), dot(8, 0)].every((d) => Math.abs(d) <= tolerance) ||
-      !(determinant > 0)
-    ) {
-      throw invalid('at', 'needs a proper rigid placement');
-    }
+    checkPlacement(m, 0, 'at');
     const column = (i: number) => new Float64Array(m.slice(i, i + 3));
     const plane = new this.golf.Plane(column(12), column(0), column(8));
     try {

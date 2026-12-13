@@ -1313,3 +1313,30 @@ Things this library has that Cinema's design does not cover:
 - Exact measurement through the kernel (`golf_inspect`) from a picked face, edge or vertex.
 - Linked views for side-by-side revisions.
 - A theme that follows the host page's colours.
+
+## Animated occurrence placements
+
+Transfer public nodes retain their child-index paths and explicit groups. The model represents
+its root; instances keep shared local geometry and world matrices. The kernel import remains a
+private flat list. Inspection and Boolean requests map public paths to import order and transform
+the imported world-space part by `currentBodyToWorld × inverse(importedBodyToWorld)`.
+Face identity and transfer-change reconciliation use public paths, not flat list indices.
+
+`Model.setPlacements(paths: readonly string[], matrices: Float32Array | Float64Array): this`
+accepts one packed column-major rigid world matrix per occurrence, translation in mm. The entire
+batch is validated before mutation. Viewer-local placements are associated with tree nodes and
+reset on tree replacement. Existing style offsets compose after the occurrence placement and
+before the body's own placement; ancestor styles still inherit by replacement. Groups govern
+visibility and selection, not transform composition. World input avoids duplicating a solver's
+kinematic computation and supports any update order.
+
+The viewer groups changes by shared body. `RenderPort.setPlacements` updates the saved matrices
+used when display layers are reapplied, the pick scene's matrices and version, and the renderer's
+instance matrices. Geometry BVHs and appearance textures are retained. `Scene.placeInstances`
+updates ordinary and variant meshes (including outlines), CAD edges and highlights, bounding
+volumes and section invalidation. Viewer bounds are invalidated without triggering automatic fit
+or rebuilding the assembly panel. Active measurements are cleared so stale asynchronous results
+cannot paint over a new pose; subsequent inspections measure the latest pose.
+
+The example and benchmark are `tests/browser/placements.mjs`; the browser contract is
+`browser_placements`, with CPU and public-API coverage in `tests/unit/transfer.test.ts`.

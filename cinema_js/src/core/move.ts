@@ -50,7 +50,8 @@ export function moved(
   return bodyToPart ? product(parent, bodyToPart) : parent;
 }
 
-function product(placement: readonly number[], move: readonly number[]): number[] {
+/** Multiply column-major matrices. */
+export function product(placement: readonly number[], move: readonly number[]): number[] {
   const out = new Array<number>(16);
   for (let col = 0; col < 4; col += 1) {
     for (let row = 0; row < 4; row += 1) {

@@ -53,3 +53,8 @@ void [groups, selected, event];
 viewer.groups;
 // @ts-expect-error colours are checked
 viewer.select(hit, { group: 'purple' });
+
+model.setPlacements([instance.path], new Float64Array(16));
+model.setPlacements([instance.path], new Float32Array(16));
+// @ts-expect-error placements require packed floating point arrays
+model.setPlacements([instance.path], [1, 0, 0]);

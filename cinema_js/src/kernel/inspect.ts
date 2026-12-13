@@ -10,10 +10,10 @@ import type { GolfModule } from './golf-types.ts';
 import type { KernelHost } from './host.ts';
 
 /** Entities of one instance: its model, its path, and entity ids (none for the whole part). */
-export type SelectionRef = { model: string; path: string; ids: string[] };
+export type SelectionRef = { model: string; path: string; ids: string[]; matrix?: number[] };
 
 /** One face of an instance, for `inspectFaces`. */
-export type FaceRef = { model: string; path: string; faceId: string };
+export type FaceRef = { model: string; path: string; faceId: string; matrix?: number[] };
 
 /** Where golf measured a value: in the world, and in the part's own space. */
 export interface InspectWitness {
@@ -68,7 +68,7 @@ export function inspect(
 ): { values: Record<string, number>; report: InspectReport } {
   return withInspection(host, (inspection, occurrence) => {
     const select = (ref: SelectionRef): number[] => {
-      const at = occurrence(ref.model, ref.path);
+      const at = occurrence(ref.model, ref.path, ref.matrix);
       return ref.ids.length === 0
         ? [inspection.part(at)]
         : ref.ids.map((id) => inspection.entity(at, host.kernelId(ref.model, ref.path, id)));
@@ -111,7 +111,7 @@ export function inspectFaces(
   return withInspection(host, (inspection, occurrence) => {
     for (const face of faces) {
       inspection.entity(
-        occurrence(face.model, face.path),
+        occurrence(face.model, face.path, face.matrix),
         host.kernelId(face.model, face.path, face.faceId),
       );
     }
@@ -127,12 +127,15 @@ export function inspectFaces(
  */
 function withInspection<T>(
   host: KernelHost,
-  use: (inspection: Inspection, occurrence: (model: string, path: string) => number) => T,
+  use: (
+    inspection: Inspection,
+    occurrence: (model: string, path: string, matrix?: number[]) => number,
+  ) => T,
 ): T {
   const golf = host.golf;
   const inspection = new golf.Inspection();
   const occurrences = new Map<string, number>();
-  const occurrence = (model: string, path: string) => {
+  const occurrence = (model: string, path: string, matrix?: number[]) => {
     const key = `${model}\u0000${path}`;
     let at = occurrences.get(key);
     if (at === undefined) {
@@ -140,7 +143,15 @@ function withInspection<T>(
       if (!instance) {
         throw new ViewerError('NotFound', `model ${model} has no instance ${path}`);
       }
-      at = inspection.add_part(instance.part, instance.location ?? golf.Location.IDENTITY);
+      const placement = matrix && host.locationOf(matrix);
+      try {
+        at = inspection.add_part(
+          instance.part,
+          placement || instance.location || golf.Location.IDENTITY,
+        );
+      } finally {
+        placement?.free();
+      }
       occurrences.set(key, at);
     }
     return at;

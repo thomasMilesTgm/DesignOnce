@@ -677,6 +677,19 @@ export class Scene {
     return result;
   }
 
+  /** Update only transforms, placing each affected body once. */
+  setPlacements(
+    model: string,
+    name: string,
+    rows: readonly { index: number; matrix: number[] }[],
+  ): void {
+    const body = this.bodies.get(bodyKey(model, name));
+    if (!body) return;
+    for (const row of rows) body.instances[row.index]?.base.fromArray(row.matrix);
+    this.placeInstances(body);
+    this.redraw();
+  }
+
   /** Places a body's instances; two or more are drawn by one InstancedMesh. */
   setInstances(
     model: string,

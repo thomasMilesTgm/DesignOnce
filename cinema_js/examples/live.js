@@ -354,7 +354,13 @@ async function load(number, presentation, ticket, options) {
     // A successful transfer is not proof of a successful frame.
     fullPresentationReady = true;
     viewer?.redraw?.();
-    const count = model.children.filter((item) => typeof item.faces === 'function').length;
+    const countParts = (nodes) =>
+      nodes.reduce(
+        (count, item) =>
+          count + (typeof item.faces === 'function' ? 1 : 0) + countParts(item.children ?? []),
+        0,
+      );
+    const count = countParts(model.children);
     status.textContent = `Version ${version} · ${count} part${count === 1 ? '' : 's'}`;
   }
 }

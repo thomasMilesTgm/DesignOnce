@@ -5,6 +5,7 @@
 
 import type { CameraState } from '../core/camera.ts';
 import type { PointerInput } from '../core/input.ts';
+import { moved } from '../core/move.ts';
 import { pixelRay, project } from '../core/projection.ts';
 import type { Vec3 } from '../core/vec3.ts';
 import {
@@ -124,6 +125,27 @@ export class FakeRenderer implements RenderPort {
       rows: instances.map((row) => ({ ...row, duration: 0 })),
     });
     this.applyStyles(model, body, instances);
+  }
+  setPlacements(
+    model: string,
+    body: string,
+    updates: readonly { index: number; matrix: number[] }[],
+  ): void {
+    const rows = this.authored.get(JSON.stringify([model, body]))?.rows;
+    if (!rows) return;
+    this.picks.setPlacements(
+      model,
+      body,
+      updates.map(({ index, matrix }) => {
+        const row = rows[index];
+        row.matrix = matrix;
+        return {
+          index,
+          matrix: [...moved(matrix, row.offset.position, row.offset.rotation, row.bodyToPart)],
+        };
+      }),
+    );
+    this.record('setPlacements', model, body, updates);
   }
   private applyStyles(model: string, body: string, original: InstanceStyle[]): void {
     const instances = displayStyles(

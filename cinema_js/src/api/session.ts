@@ -245,6 +245,15 @@ export class Session {
         const byLeaf = new Map(nodes.map((node) => [node.leaf, node.path]));
         paths = new Map([['', '']]);
         for (const node of state.nodes) {
+          if (
+            node.kind === 'group' &&
+            nodes.some(
+              (next) => next.kind === 'group' && next.path === node.path && next.name === node.name,
+            )
+          ) {
+            paths.set(node.path, node.path);
+            continue;
+          }
           const path = byLeaf.get(node.leaf);
           if (path !== undefined && node.leaf !== undefined) paths.set(node.path, path);
         }

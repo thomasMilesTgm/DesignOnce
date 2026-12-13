@@ -15,6 +15,29 @@ import type { ModelOwnerToken } from './model-owner.ts';
 import type { DisplayRecord } from './render-request.ts';
 import type { Feature } from './sources.ts';
 
+/** Index immutable tree snapshots once, including group children. */
+const nodeIndices = new WeakMap<
+  TreeNodeData[],
+  {
+    paths: Map<string, TreeNodeData>;
+    children: Map<string, TreeNodeData[]>;
+  }
+>();
+function nodeIndex(nodes: TreeNodeData[]) {
+  let index = nodeIndices.get(nodes);
+  if (!index) {
+    index = { paths: new Map(), children: new Map() };
+    for (const node of nodes) {
+      index.paths.set(node.path, node);
+      const children = index.children.get(node.parent) ?? [];
+      children.push(node);
+      index.children.set(node.parent, children);
+    }
+    nodeIndices.set(nodes, index);
+  }
+  return index;
+}
+
 /** What the model objects need from their viewer. */
 export interface ModelHost {
   readonly styles: StyleTable;
@@ -26,7 +49,19 @@ export interface ModelHost {
    * Sends the styles of a model to the drawing layer again: of the bodies of the instances at or
    * under `paths`, or of every body when `paths` is left out.
    */
-  restyle(model: string, duration?: number, paths?: string[]): void;
+  restyle(
+    model: string,
+    duration?: number,
+    paths?: string[],
+    skipFit?: boolean,
+    refreshTree?: boolean,
+  ): void;
+  setPlacements(
+    model: string,
+    paths: readonly string[],
+    matrices: Float32Array | Float64Array,
+  ): void;
+  placement(model: string, path: string): readonly number[];
   visibilityChanged(model: string, paths: string[]): void;
   /** The golf part of a definition, in page mode. */
   part(model: string, name: string): GolfPart | undefined;
@@ -165,6 +200,9 @@ export abstract class Styled {
       this.modelName,
       duration,
       targets.map((t) => t.path),
+      false,
+      checked === null ||
+        Object.keys(checked).some((key) => key !== 'position' && key !== 'rotation'),
     );
     return this;
   }
@@ -218,6 +256,8 @@ export function restoreOwnStyles(saved: OwnStyles): void {
     t.modelName,
     0,
     saved.values.map((v) => v.path),
+    false,
+    saved.keys.some((key) => key !== 'position' && key !== 'rotation'),
   );
 }
 
@@ -362,10 +402,9 @@ export class Node extends Styled {
 
   get children(): Array<Node | Instance> {
     this.assertCurrent();
-    return this.owner
-      .nodes(this.modelName)
-      .filter((n) => n.parent === this.path)
-      .map((n) => this.model.node(n.path));
+    return (nodeIndex(this.owner.nodes(this.modelName)).children.get(this.path) ?? []).map((n) =>
+      this.model.node(n.path),
+    );
   }
 
   /**
@@ -511,7 +550,7 @@ export class Instance extends Node {
       return undefined;
     }
     const [x, y, z] = sum.map((v) => v / count);
-    const m = this.data().location ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const m = this.owner.placement(this.modelName, this.path);
     return [
       m[0] * x + m[4] * y + m[8] * z + m[12],
       m[1] * x + m[5] * y + m[9] * z + m[13],
@@ -521,7 +560,7 @@ export class Instance extends Node {
 
   /** The box of the drawn points, placed where this instance is; a fit target for the camera. */
   bounds(): { min: [number, number, number]; max: [number, number, number] } {
-    const m = this.data().location ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const m = this.owner.placement(this.modelName, this.path);
     const min: [number, number, number] = [Infinity, Infinity, Infinity];
     const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
     for (const points of this.drawn().values()) {
@@ -589,6 +628,17 @@ export class Model extends Styled {
   }
 
   /**
+   * Set world occurrence placements in mm, one column-major 4x4 rigid matrix per path.
+   * Copies the input synchronously. Paths must be unique instances in this model.
+   * Styles remain local offsets; descendants keep their own world placements.
+   */
+  setPlacements(paths: readonly string[], matrices: Float32Array | Float64Array): this {
+    this.assertCurrent();
+    this.owner.setPlacements(this.name, paths, matrices);
+    return this;
+  }
+
+  /**
    * Applies a transfer change file to a model loaded from a transfer file: only the faces and edges
    * it removes and adds are redrawn.
    */
@@ -641,7 +691,7 @@ export class Model extends Styled {
   /** The node or instance at a path. */
   node(path: string): Node | Instance {
     this.assertCurrent();
-    const data = this.owner.nodes(this.name).find((n) => n.path === path);
+    const data = nodeIndex(this.owner.nodes(this.name)).paths.get(path);
     if (!data) {
       throw new ViewerError('NotFound', `model ${this.name} has no node ${path}`);
     }
@@ -650,10 +700,9 @@ export class Model extends Styled {
 
   get children(): Array<Node | Instance> {
     this.assertCurrent();
-    return this.owner
-      .nodes(this.name)
-      .filter((n) => n.parent === '')
-      .map((n) => this.node(n.path));
+    return (nodeIndex(this.owner.nodes(this.name)).children.get('') ?? []).map((n) =>
+      this.node(n.path),
+    );
   }
 
   /** The first node with a name, depth first; an instance when the name is a part's. */

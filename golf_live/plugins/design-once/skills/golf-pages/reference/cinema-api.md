@@ -102,6 +102,22 @@ keeps this association when a transfer change updates the definition. If several
 `part_key()` and the part name, when set, must identify one definition. For an ambiguous part, pass
 one of the definition names listed in the error as a string.
 
+## Animated assemblies
+
+Transfer groups and occurrences remain nested in `model.children`, `node.children` and the
+assembly panel. Resolve link occurrences with `model.find(name)` or `model.instance(path)`.
+Load once, then call `model.setPlacements(paths, matrices)` for animation. `paths` is an array of
+unique instance paths; `matrices` is a `Float64Array` or `Float32Array` with 16 values per path in
+that order. Matrices are column-major rigid **world** placements, with translation in millimetres
+at indices 12–14. The call copies its input synchronously and returns the model.
+
+Moving an occurrence does not move descendants: supply every link's world placement, including
+collision overlays. Geometry retains its local body placement. Style position/rotation remain
+local offsets after the supplied matrix; use zero offsets for solver-computed complete poses.
+Transforms update picking, bounds and selection outlines without re-tessellation or appearance
+processing. An open measurement clears when its model moves; measure again at the new pose.
+Placements are local to the viewer and reset on model-tree replacement.
+
 ## Controls and bindings
 
 Use `viewer.bindings.mouseButtons = { MIDDLE: 'pan' }` to replace one mouse slot.

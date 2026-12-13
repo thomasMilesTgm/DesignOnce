@@ -113,3 +113,5 @@ mode and the viewport. Compare results from one machine only.
 
 The run warns when WebGL reports a software renderer in the other modes. The user who runs it must
 be able to open the GPU (`/dev/dri/renderD*`, group `render` on most systems).
+
+For nested and flat animation updates, see the [assembly placement benchmark](placements.md).

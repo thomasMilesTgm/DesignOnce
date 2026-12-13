@@ -14,6 +14,7 @@ function fakeViewer(onLoad?: (source: unknown) => void) {
     Object.defineProperties(instance, {
       name: { value: name },
       path: { value: name },
+      children: { value: [] },
       faceIds: { value: ['top'] },
       faces: {
         value: (id: string | string[]) => ({
@@ -44,6 +45,10 @@ function fakeViewer(onLoad?: (source: unknown) => void) {
       remove: async () => calls.push(['remove', 'extra']),
     },
   ];
+  for (const model of models)
+    Object.assign(model, {
+      traverse: (visit: (node: Instance) => void) => model.children.forEach(visit),
+    });
   let loads = 0;
   const viewer = {
     load: async (source: unknown) => {

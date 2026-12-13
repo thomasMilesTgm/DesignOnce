@@ -98,8 +98,13 @@ export function createPresenter(
   let styled: Styled[] = [];
   let sectioned: ReturnType<typeof applyRender> | undefined;
   let disposed = false;
-  const instances = (of = model) =>
-    of ? of.children.filter((n): n is Instance => typeof (n as Instance).faces === 'function') : [];
+  const instances = (of = model): Instance[] => {
+    const result: Instance[] = [];
+    of?.traverse((node) => {
+      if (typeof (node as Instance).faces === 'function') result.push(node as Instance);
+    });
+    return result;
+  };
   const style = (target: Styled, value: Record<string, unknown>) => {
     target.style(value);
     styled.push(target);

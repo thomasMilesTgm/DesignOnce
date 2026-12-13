@@ -56,7 +56,8 @@ export class AssemblyTreePanel {
     const current = this.focusKey;
     const hadFocus = this.list.contains(document.activeElement);
     this.list.replaceChildren();
-    for (const row of this.tree.rows) this.add(row, this.list, 1);
+    const selected = treeKey(this.tree.state.selected ?? { model: '' });
+    for (const row of this.tree.rows) this.add(row, this.list, 1, selected);
     const focused = current && this.items().find((item) => item.dataset.key === current);
     if (focused) {
       focused.tabIndex = 0;
@@ -70,7 +71,7 @@ export class AssemblyTreePanel {
     );
   }
 
-  private add(row: TreeRow, parent: HTMLElement, level: number): void {
+  private add(row: TreeRow, parent: HTMLElement, level: number, selected: string): void {
     const heading = !row.target.model;
     const key = treeKey(row.target);
     const open = !this.collapsed.has(key);
@@ -87,10 +88,7 @@ export class AssemblyTreePanel {
     item.tabIndex = this.focusKey === key ? 0 : -1;
     if (row.children.length) item.setAttribute('aria-expanded', String(open));
     if (!heading) {
-      item.setAttribute(
-        'aria-selected',
-        String(treeKey(this.tree.state.selected ?? { model: '' }) === key),
-      );
+      item.setAttribute('aria-selected', String(selected === key));
       item.setAttribute('aria-disabled', String(row.effectiveHidden));
       item.addEventListener('pointerenter', () => this.preview(row.target));
     }
@@ -147,7 +145,7 @@ export class AssemblyTreePanel {
       const children = document.createElement('div');
       children.setAttribute('role', 'group');
       children.hidden = !open;
-      for (const child of row.children) this.add(child, children, level + 1);
+      for (const child of row.children) this.add(child, children, level + 1, selected);
       parent.append(children);
     }
   }

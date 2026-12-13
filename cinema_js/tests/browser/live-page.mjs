@@ -373,7 +373,7 @@ try {
   // bluer (near 1.23).
   check(r > 100 && b / r > 0.8 && b / r < 0.95, `the section view is capped: ${[r, b]}`);
   // A resolved feature reference uses the saved plane and face ids in the browser capture.
-  const block = window.live.model.children.find((instance) => instance.name === 'block');
+  const block = window.live.model.find('block');
   check(block?.faceIds.length > 0, 'the transferred block has CAD face ids');
   state.threads[0].activity.push({
     id: 4,

@@ -1012,3 +1012,34 @@ genrule(
     default_target_platform = "oss//build/platforms:wasm32",
     modifiers = ["prelude//cpu:wasm32", "prelude//os:none"],
 )
+
+# A reproducible animation comparison in system Chrome using SwiftShader.
+sh_binary(
+    name = "placements_runner",
+    main = "tests/run-placements.sh",
+    resources = ["tests/run-placements.mjs", "tests/browser/placements.html", "tests/browser/placements.mjs"],
+)
+
+command_alias(
+    name = "measure_placements",
+    exe = ":placements_runner",
+    args = [NODE, "$(location :browser_dist)", read_root_config("cinema", "playwright_module", "")],
+    default_target_platform = "oss//build/platforms:wasm32",
+    modifiers = ["prelude//cpu:wasm32", "prelude//os:none"],
+)
+
+wasm_browser_page(
+    name = "placements_page",
+    dist = ":browser_dist",
+    page = "tests/browser/placements-test.html",
+    files = ["tests/browser/placements-test.mjs"],
+    default_target_platform = "oss//build/platforms:wasm32",
+    modifiers = ["prelude//cpu:wasm32", "prelude//os:none"],
+)
+
+local_gpu_test(
+    name = "browser_placements",
+    test = ":placements_page",
+    default_target_platform = "oss//build/platforms:wasm32",
+    modifiers = ["prelude//cpu:wasm32", "prelude//os:none"],
+)

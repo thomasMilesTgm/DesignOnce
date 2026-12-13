@@ -470,6 +470,8 @@ export function markLines(rows: TransferFaceMarks[], faces: TransferFace[]): Edg
 
 /** A placed use of a part, named as the kernel names it when it loads the file. */
 export type TransferInstance = {
+  /** Public occurrence path in the transfer tree. */
+  path: string;
   leaf?: string;
   part: number;
   occurrence?: Colour | null;
@@ -522,6 +524,7 @@ export function instances(model: TransferModel): TransferInstance[] {
       const unique = instanceName(part.name, names);
       names.push(unique);
       out.push({
+        path: path || '/0',
         leaf: node.leaf,
         name: unique,
         part: node.part as number,
@@ -605,8 +608,7 @@ function bounds(faces: FaceMesh[], other: Float32Array[] = []): { min: number[];
 
 /** Resolve a face against its occurrence, part definition and owning body. */
 export function faceIdentity(file: TransferModel, path: string, face: string): FaceIdentity | null {
-  const index = /^\/(0|[1-9]\d*)$/.exec(path);
-  const use = index && instances(file)[Number(index[1])];
+  const use = instances(file).find((instance) => instance.path === path);
   if (!use?.leaf) return null;
   const leaf = file.source.tree.leaves.find((row) => row.key === use.leaf);
   const part = file.source.parts.find(
@@ -641,11 +643,11 @@ export function modelEvents(
     return true;
   });
   const nodes = placed.map(
-    (instance, i): TreeNodeData => ({
-      path: `/${i}`,
+    (instance): TreeNodeData => ({
+      path: instance.path,
       name: instance.name,
       kind: 'instance',
-      parent: '',
+      parent: instance.path.slice(0, instance.path.lastIndexOf('/')),
       part: shared.get(instance.body) ?? instance.name,
       location: instance.location,
       partToWorld: instance.partToWorld,
@@ -657,6 +659,28 @@ export function modelEvents(
       body: instance.body,
     }),
   );
+  const groups = (node: TransferNode, path: string) => {
+    if (path && node.part == null)
+      nodes.push({
+        path,
+        parent: path.slice(0, path.lastIndexOf('/')),
+        name: node.name,
+        kind: 'group',
+      });
+    (node.children ?? []).forEach((child, index) => {
+      groups(child, `${path}/${index}`);
+    });
+  };
+  groups(file.root, '');
+  // Parents precede children; numeric child indices retain transfer order beyond nine children.
+  nodes.sort((a, b) => {
+    const left = a.path.split('/').slice(1).map(Number);
+    const right = b.path.split('/').slice(1).map(Number);
+    for (let i = 0; i < Math.min(left.length, right.length); i++) {
+      if (left[i] !== right[i]) return left[i] - right[i];
+    }
+    return left.length - right.length;
+  });
   const bodies = geometry.map((instance) => {
     const body = file.bodies[instance.body];
     if (!body) {

@@ -14,6 +14,13 @@ const check = (ok, what) => {
 const wasmFetched = () =>
   performance.getEntriesByType('resource').some((r) => r.name.endsWith('.wasm'));
 
+const occurrences = (model) => {
+  const result = [];
+  model.traverse((node) => {
+    if (node.faceIds) result.push(node);
+  });
+  return result;
+};
 let viewer;
 try {
   // Without the early read, nothing fetches the golf WASM until a request needs the kernel.
@@ -27,7 +34,7 @@ try {
   });
   const model = await viewer.load('assembly.golf-transfer');
   const hasGroups = () =>
-    model.children.every(
+    occurrences(model).every(
       (instance) =>
         instance.group === 'context' && JSON.stringify(instance.groups) === '["context","parts"]',
     );
@@ -35,7 +42,7 @@ try {
   const tree = document.querySelector('#a .golf-assembly-tree');
   check(tree?.querySelector('[role=tree]'), 'the default assembly tree is accessible');
   const root = viewer.tree.rows[0];
-  check(root.count === model.children.length, 'each transfer occurrence has a tree leaf');
+  check(root.count === occurrences(model).length, 'each transfer occurrence has a tree leaf');
   check(root.children[0]?.target.path === model.children[0]?.path, 'tree rows use hierarchy paths');
   let treeChanges = 0;
   viewer.on('treechange', () => treeChanges++);
@@ -241,13 +248,11 @@ try {
     sheet.size[0] === 240 && sheet.size[1] === 180,
     `three views on two columns: ${sheet.size}`,
   );
-  const first = model.children.find((c) => c.faceIds);
+  const first = occurrences(model)[0];
   const before = JSON.stringify(first.style());
   const styled = await pixel(
     await viewer.capture({
-      style: model.children
-        .filter((c) => c.faceIds)
-        .map((target) => ({ target, style: { color: '#ff0000' } })),
+      style: occurrences(model).map((target) => ({ target, style: { color: '#ff0000' } })),
     }),
     200,
     150,
@@ -323,7 +328,10 @@ try {
   const white = (p) => near(p, background);
   const bare = await corners(false);
   const gone = bare.findIndex(white);
-  check(gone >= 0 && !bare.every(white), `one top corner is cut away: ${JSON.stringify(bare)}`);
+  check(
+    gone >= 0 && !bare.every(white),
+    `one top corner is cut away: ${JSON.stringify({ bare, background, camera: viewer.camera.toJSON() })}`,
+  );
   const ghost = (await corners(true))[gone];
   check(!white(ghost), `the ghost draws the cut corner faintly: ${ghost}`);
   check(viewer.sections.length === 0, 'clearing the display takes its sections away');
@@ -342,7 +350,7 @@ try {
         JSON.stringify(eager.camera.target.toArray()) === JSON.stringify(whole.target),
       'default preload fits both bodies before the background read',
     );
-    await eager.inspect(loaded.children.find((child) => child.faceIds));
+    await eager.inspect(occurrences(loaded)[0]);
     check(
       Math.abs(eager.camera.height - whole.height) < 1e-5 &&
         JSON.stringify(eager.camera.target.toArray()) === JSON.stringify(whole.target),
@@ -350,7 +358,7 @@ try {
     );
     eager.camera.target.x += 10;
     const moved = JSON.stringify(eager.camera.toJSON());
-    await eager.inspect(loaded.children.find((child) => child.faceIds));
+    await eager.inspect(occurrences(loaded)[0]);
     check(
       JSON.stringify(eager.camera.toJSON()) === moved,
       'an inspection does not refit a moved camera',

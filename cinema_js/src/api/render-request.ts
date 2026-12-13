@@ -165,7 +165,10 @@ export function applyRender(
   request: RenderRequest,
   partHighlights: Array<{ name: string; highlight: string[] }> = [],
 ): RenderScene {
-  const all = model.children.filter((n): n is Instance => n instanceof Instance);
+  const all: Instance[] = [];
+  model.traverse((node) => {
+    if (node instanceof Instance) all.push(node);
+  });
   const visible = all.filter(
     (i) => (!request.parts || request.parts.includes(i.name)) && !request.hidden?.includes(i.name),
   );

@@ -668,7 +668,7 @@ test('same-named group occurrences have distinct references and preserve body co
   }));
   const nodes = modelEvents('m', source).nodes;
   assert.deepEqual(
-    nodes.map((n) => [n.groups, n.groupRefs, n.body]),
+    nodes.filter((n) => n.kind === 'instance').map((n) => [n.groups, n.groupRefs, n.body]),
     [
       [['same'], ['/0'], 0],
       [['same'], ['/0'], 0],
@@ -1060,7 +1060,7 @@ test('default preload and body changes survive worker recovery with occurrence m
     after.set_face_colour(before.faces().to_array()[0], [1, 0, 0]);
     const source = new golf.Group('root').with_group(new golf.Group('same').with_part(saved));
     const model = await viewer.load(golf.export_transfer(source, 0.1, 15));
-    const lead = model.children[0] as import('../../src/api/model.ts').Instance;
+    const lead = model.find('lead') as import('../../src/api/model.ts').Instance;
     await untilTransfer(() => loads.length === 1);
     await viewer.inspect(lead);
     await model.applyChange(golf.transfer_change(saved, after, 0.1, 15));
@@ -1159,18 +1159,18 @@ test('a shared transfer can recover after the viewer that loaded it is disposed'
     coloured.set_colour([0, 1, 0]);
     const source = new golf.Group('root').with_group(new golf.Group('same').with_part(coloured));
     const model = await viewer.load(golf.export_transfer(source, 0.1, 15));
-    await viewer.inspect(model.children[0]);
+    await viewer.inspect(model.instance('/0/0'));
     const shared = other.add(model);
     await new Promise<void>(queueMicrotask);
     const rows = otherPort.of('setStyles').at(-1)?.[2] as Array<{ face: { color: string } }>;
     assert.equal(rows[0].face.color, '#00ff00');
-    const before = (shared.children[0] as import('../../src/api/model.ts').Instance).groupRefs;
+    const before = (shared.instance('/0/0') as import('../../src/api/model.ts').Instance).groupRefs;
     viewer.dispose();
     crash();
-    await other.inspect(shared.children[0]);
+    await other.inspect(shared.instance('/0/0'));
     assert.deepEqual(loads, [0, 0]);
     assert.deepEqual(
-      (shared.children[0] as import('../../src/api/model.ts').Instance).groupRefs,
+      (shared.instance('/0/0') as import('../../src/api/model.ts').Instance).groupRefs,
       before,
     );
   } finally {
@@ -1776,4 +1776,198 @@ test('authored placement replay matches a full export and rejects a stale source
   assert.throws(() => replayOwned(target, delta.change), /stale assembly/);
   assert.deepEqual(start.source.layout?.roots[1].location.translation, [0, 0, 0]);
   assert.deepEqual(applied.source.layout?.roots[1].location.translation, [12, 0, 0]);
+});
+
+test('nested transfer groups are public nodes and hide/select their descendants', async () => {
+  const { viewer, port } = await transferViewer(false);
+  try {
+    const box = golf.Part.cuboid(2, 4, 6);
+    box.set_name('link');
+    const source = new golf.Group('root')
+      .with_group(new golf.Group('robot').with_group(new golf.Group('arm').with_part(box)))
+      .with_part(box);
+    const loaded = await viewer.load(golf.export_transfer(source, 0.1, 15));
+    const robot = loaded.node('/0');
+    const arm = loaded.node('/0/0');
+    const link = loaded.instance('/0/0/0');
+    assert.deepEqual(
+      loaded.children.map((node) => node.path),
+      ['/0', '/1'],
+    );
+    assert.equal(robot.name, 'robot');
+    assert.equal(arm.name, 'arm');
+    assert.equal(link.name, 'link');
+    assert.equal(link.parent?.path, arm.path);
+    assert.deepEqual(
+      arm.children.map((node) => node.path),
+      [link.path],
+    );
+    const paths: string[] = [];
+    loaded.traverse((node) => paths.push(node.path));
+    assert.deepEqual(paths, ['/0', '/0/0', '/0/0/0', '/1']);
+    viewer.select(robot);
+    assert.equal(viewer.selection.length, 1);
+    robot.hidden = true;
+    await Promise.resolve();
+    assert.equal(port.picks.isDrawn(loaded.name, link.path), false);
+    assert.equal(port.picks.isDrawn(loaded.name, '/1'), true);
+    robot.hidden = false;
+    await viewer.inspect(link);
+    assert.equal(link.parent?.name, 'arm');
+    assert.ok(Math.abs(Number((await link.info()).volume) - 48) < 1e-10); // Floating-point volume integration.
+  } finally {
+    viewer.dispose();
+  }
+});
+
+for (const ArrayType of [Float32Array, Float64Array]) {
+  test(`world placements update shared geometry, bounds, picks and inspection (${ArrayType.name})`, async () => {
+    const { viewer, port } = await transferViewer(false);
+    try {
+      const box = golf.Part.cuboid(2, 4, 6);
+      box.set_name('link');
+      const shifted = box.fork();
+      shifted.move_by(golf.Location.translation(50, 0, 0));
+      const loaded = await viewer.load(
+        golf.export_transfer(
+          new golf.Group('root').with_group(
+            new golf.Group('robot').with_part(shifted).with_part(box),
+          ),
+          0.1,
+          15,
+        ),
+      );
+      const a = loaded.instance('/0/0'),
+        b = loaded.instance('/0/1');
+      assert.throws(() => loaded.setPlacements(['/0'], new Float64Array(16)), {
+        name: 'ViewerError',
+        code: 'InvalidValue',
+        path: 'setPlacements',
+        message: 'setPlacements: unknown or repeated instance /0',
+      });
+      const paths = [b.path, a.path];
+      const matrices = new ArrayType([
+        ...[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 120, 50, 0, 1],
+        ...[0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 100, 0, 0, 1],
+      ]);
+      await Promise.resolve();
+      port.pickRay([50, 0, 20], [0, 0, -1]);
+      assert.ok([...port.picks.bodies.values()].some((body) => body.faceTree));
+      const styles = port.of('setStyles').length;
+      const meshes = port.of('applyChanges').length;
+      const trees = [...port.picks.bodies.values()].map((body) => body.faceTree);
+      assert.equal(loaded.setPlacements(paths, matrices), loaded);
+      matrices.fill(0); // The caller can reuse or release its WASM buffer immediately.
+      assert.equal(port.of('setStyles').length, styles);
+      assert.equal(port.of('applyChanges').length, meshes);
+      [...port.picks.bodies.values()].forEach((body, i) => {
+        assert.equal(body.faceTree, trees[i]);
+      });
+      assert.deepEqual(a.bounds(), { min: [98, 49, -3], max: [102, 51, 3] });
+      assert.deepEqual(loaded.node('/0').bounds(), { min: [98, 48, -3], max: [121, 52, 3] });
+      assert.ok(port.pickRay([99, 50, 20], [0, 0, -1]).some((hit) => hit.instance === a.path));
+      assert.equal(port.pickRay([51, 1, 20], [0, 0, -1]).length, 0);
+      const report = await viewer.inspect(a, b);
+      assert.ok(Math.abs(report.values.minimumDistance - 17) < 1e-6, JSON.stringify(report.values));
+      const pickedInstance = port.picks.instance(loaded.name, a.path);
+      assert.ok(pickedInstance);
+      const placedMatrix = [...pickedInstance.matrix];
+      a.style({ color: '#ff0000' });
+      await Promise.resolve();
+      assert.deepEqual(port.picks.instance(loaded.name, a.path)?.matrix, placedMatrix);
+      viewer.setDisplayLayer('temporary', [{ target: a, style: { outline: '#00ff00' } }]);
+      viewer.setDisplayLayer('temporary', null);
+      assert.deepEqual(port.picks.instance(loaded.name, a.path)?.matrix, placedMatrix);
+    } finally {
+      viewer.dispose();
+    }
+  });
+}
+
+test('placement batches validate atomically and reject stale model handles', async () => {
+  const { viewer, port } = await transferViewer(false);
+  try {
+    const loaded = await viewer.load(golf.export_transfer(assembly(), 0.1, 15));
+    await Promise.resolve();
+    const original = loaded.bounds();
+    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const valid = new Float64Array([...identity, ...identity]);
+    const rejects = (paths: string[], matrices: Float64Array, message: string) => {
+      const before = ['/0', '/1'].map((path) => [...viewer.placement(loaded.name, path)]);
+      assert.throws(() => loaded.setPlacements(paths, matrices), {
+        name: 'ViewerError',
+        code: 'InvalidValue',
+        path: 'setPlacements',
+        message: `setPlacements: ${message}`,
+      });
+      assert.deepEqual(
+        ['/0', '/1'].map((path) => [...viewer.placement(loaded.name, path)]),
+        before,
+      );
+      assert.equal(port.of('setPlacements').length, 0);
+      assert.deepEqual(loaded.bounds(), original);
+    };
+    for (const [offset, value] of [
+      [0, NaN],
+      [0, Infinity],
+      [0, 2],
+      [0, -1],
+      [4, 0.5],
+      [3, 0.5],
+    ]) {
+      const matrices = valid.slice();
+      matrices[12] = 42;
+      matrices[16 + offset] = value;
+      rejects(
+        ['/0', '/1'],
+        matrices,
+        Number.isFinite(value)
+          ? 'needs proper rigid matrices (no scale, shear or reflection)'
+          : 'needs finite matrices',
+      );
+    }
+    rejects(['/0', '/0'], valid, 'unknown or repeated instance /0');
+    rejects(['/0', '/missing'], valid, 'unknown or repeated instance /missing');
+    rejects(['/0'], valid, 'needs paths and exactly 16 typed-array values per path');
+    const sparse = new Array<string>(2);
+    sparse[1] = '/1';
+    const moving = valid.slice();
+    moving[28] = 42;
+    rejects(sparse, moving, 'paths[0] needs a string instance path');
+    rejects(
+      ['/0', undefined as unknown as string],
+      moving,
+      'paths[1] needs a string instance path',
+    );
+    loaded.setPlacements([], new Float64Array());
+    await loaded.remove();
+    assert.throws(() => loaded.setPlacements([], new Float64Array()), { code: 'NotFound' });
+  } finally {
+    viewer.dispose();
+  }
+});
+
+test('nested face identity survives a recolour at its public path', () => {
+  const box = golf.Part.cuboid(2, 4, 6);
+  const old = box.fork();
+  const before = model(
+    golf.export_transfer(
+      new golf.Group('root').with_group(
+        new golf.Group('robot').with_group(new golf.Group('arm').with_part(old)),
+      ),
+      0.1,
+      15,
+    ),
+  );
+  const face = box.faces().to_array()[0];
+  const identity = faceIdentity(before, '/0/0/0', face.id());
+  assert.ok(identity);
+  box.set_face_colour(face, [1, 0, 0]);
+  const delta = readTransfer(golf.transfer_change(old, box, 0.1, 15));
+  assert.equal(delta.kind, 'change');
+  const after = replayOwned(before, delta.change);
+  assert.deepEqual(
+    faceSuccessors(before, after, delta.change)(identity),
+    faceIdentity(after, '/0/0/0', face.id()),
+  );
 });

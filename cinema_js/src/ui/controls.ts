@@ -255,6 +255,14 @@ export class OverlayControls {
     if (tool) tool.style.display = on ? '' : 'none';
     if (!on) this.enable(false);
   }
+  /** Discard results and pending measurements of an assembly that moved. */
+  placementsChanged(model: string): void {
+    if (this.picks.some((pick) => pick.model === model)) {
+      this.clear();
+      this.say('Assembly moved. Select surfaces to measure again.');
+    }
+  }
+
   setInspector(inspector: Inspector): void {
     this.inspector = inspector;
   }
